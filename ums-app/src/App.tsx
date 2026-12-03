@@ -14,6 +14,7 @@ import Tenders from './pages/Tenders';
 import Invoices from './pages/Invoices';
 import Projects from './pages/Projects';
 import Tasks from './pages/Tasks';
+import Calendar from './pages/Calendar'; // <-- ADDED
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
     const { user } = useAuth();
@@ -43,6 +44,7 @@ function AppRoutes() {
                 <Route path="invoices" element={<Invoices />} />
                 <Route path="projects" element={<Projects />} />
                 <Route path="tasks" element={<Tasks />} />
+                <Route path="calendar" element={<Calendar />} /> {/* <-- ADDED */}
             </Route>
         </Routes>
     );

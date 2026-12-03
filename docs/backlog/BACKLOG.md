@@ -106,3 +106,25 @@ None yet.
 - **Description:** Currently, the UI uses `user.org` as the hardcoded primary workspace. To support users belonging to multiple workspaces (e.g., VSC Mining and VSC Aggregates), implement a dynamic `activeOrg` context in React. The Rust backend and S3 paths (`ums/orgs/{org-id}/`) are already multi-tenant ready, so this is purely a UI and sync-watcher refactor. Requires a UI to map local folders to specific workspaces when switching.
 - **Blocking:** no
 - **Owner:** Petro@ATG
+
+### DOC-017: Task Manager Phase 2 Features
+
+- **Description:** With the Maker-Checker workflow and Task Modals now live (Phase 1), the following enhancements are logged for Phase 2:
+  - **Comments:** Add a thread to the Task Detail modal so Creator/Assignee can discuss blockers or requirements without leaving the app.
+  - **Attachments:** Allow uploading files from the Task Detail modal directly to S3 (`{org_id}/shared/tasks/{task_id}/`).
+  - **Subtasks:** Allow a task to have sub-tasks (parent_id -> task_id relationships).
+  - **Reminders:** Background Rust loop to notify users 24 hours before a due date.
+- **Blocking:** no
+- **Owner:** Petro@ATG
+
+### DOC-018: Autentico Client-Side Key Rotation
+
+- **Description:** The client currently relies on the embedded `autentico-public.pem` for JWT verification. If the Autentico server rotates its keypair, the client will reject valid tokens until rebuilt. Implement a background check to fetch the latest public key from `GET /api/v1/public-key` and store it in the OS keyring, falling back to the embedded key only if the network is unreachable.
+- **Blocking:** no (deferred, but necessary for long-term maintenance)
+- **Owner:** Petro@ATG
+
+### DOC-019: Task Manager Real-Time Refresh
+
+- **Description:** Because of the local-first caching, a user viewing the Task Manager will not see tasks created by another user on a different PC until they refresh the page. Implement a lightweight background poll (e.g., every 5 minutes) or a Tauri event listener to refresh the task list when the S3 JSON file changes.
+- **Blocking:** no
+- **Owner:** Petro@ATG

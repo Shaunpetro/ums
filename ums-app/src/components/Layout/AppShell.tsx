@@ -2,7 +2,7 @@
 // Purpose: Main layout with theme-aware company logo, compliance alerts, company switcher, sync mode banners, and tray-aware UI.
 
 import { Outlet, NavLink, useLocation, useNavigate } from 'react-router-dom';
-import { LayoutDashboard, HardDrive, FileText, Receipt, Briefcase, CheckSquare, HelpCircle, Sun, Moon, Building2, LogOut, Activity, RefreshCw, ChevronDown, Settings, Plus, Check, AlertTriangle, XCircle } from 'lucide-react';
+import { LayoutDashboard, HardDrive, FileText, Receipt, Briefcase, CheckSquare, HelpCircle, Sun, Moon, Building2, LogOut, Activity, RefreshCw, ChevronDown, Settings, Plus, Check, AlertTriangle, XCircle, Calendar as CalendarIcon } from 'lucide-react';
 import { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
@@ -20,6 +20,7 @@ const NAV_ITEMS = [
     { path: '/', label: 'Dashboard', icon: <LayoutDashboard size={18} /> },
     { path: '/storage', label: 'Storage Drive', icon: <HardDrive size={18} /> },
     { path: '/clients', label: 'Clients & CRM', icon: <Building2 size={18} /> },
+    { path: '/calendar', label: 'Calendar', icon: <CalendarIcon size={18} /> }, // <-- ADDED
     { path: '/tenders', label: 'Tenders', icon: <FileText size={18} /> },
     { path: '/invoices', label: 'Invoices', icon: <Receipt size={18} /> },
     { path: '/projects', label: 'Projects', icon: <Briefcase size={18} /> },
@@ -474,7 +475,7 @@ export default function AppShell() {
                             <RefreshCw size={10} className={isFlushing ? 'spin' : ''} /> Sync Now
                         </button>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                <Activity size={12} color={syncMode !== 'active' ? 'var(--ubv-danger)' : isFullySyncing ? 'var(--ubv-success)' : 'var(--ubv-warning)'} />
+                            <Activity size={12} color={syncMode !== 'active' ? 'var(--ubv-danger)' : isFullySyncing ? 'var(--ubv-success)' : 'var(--ubv-warning)'} />
                             {syncMode === 'upload_only' ? 'Upload Only' : syncMode === 'disabled' ? 'Sync Suspended' : isFullySyncing ? 'Sync Active' : 'Sync Paused'}
                         </div>
                         <span>v{appVersion} | Last Updated: {lastUpdated}</span>

@@ -1,0 +1,54 @@
+{
+  "kit_path": "E:\\Creative Cloud\\Design\\2026\\atg\\Dev\\Ubuveil UMS\\scripts",
+  "project_name": "Ubuveil Management System",
+  "current_stage": "06",
+  "schema_version": 1,
+  "name": "Ubuveil UMS",
+  "type": "tauri",
+  "packs": [
+    "web",
+    "tauri"
+  ],
+  "prefix": "ums",
+  "roles": {
+    "owner": "Owner (signs off decisions and releases)",
+    "architect": "You (decides structure and stages)",
+    "executor": "Claude Code"
+  },
+  "rules": {
+    "disabled": [],
+    "params": {}
+  },
+  "deviations": [],
+  "locations": {
+    "repo": "E:\\Creative Cloud\\Design\\2026\\atg\\Dev\\Ubuveil UMS",
+    "backup": "E:\\UbuveilBackup",
+    "environments": [
+      "local",
+      "staging",
+      "production"
+    ],
+    "secrets": "docs/dev/DEV-GUIDE.md (gitignored)",
+    "assets": "assets/"
+  },
+  "asset_strategy": {
+    "mode": "undecided",
+    "options": [
+      "licensed",
+      "own-svg",
+      "own-animated",
+      "mixed"
+    ],
+    "notes": ""
+  },
+  "model": {
+    "provider": "ollama",
+    "coder": "qwen2.5-coder:7b",
+    "planner": "deepseek-r1:8b",
+    "num_ctx": 16384
+  },
+  "limits": {
+    "brief_max_tokens": 2500
+  },
+  "kit_version": "0.7.1"
+}

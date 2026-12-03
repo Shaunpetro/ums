@@ -1,0 +1,27 @@
+{
+  "_path": "brand.json",
+  "schema_version": 1,
+  "name": "Ubuveil UMS",
+  "note": "Starter palette that passes contrast. Replace with the real brand, then run 'kit.py check'.",
+  "palette": {
+    "neutral": {"bg": "#FFFFFF", "surface": "#F5F5F4", "text": "#1C1917"},
+    "secondary": {"main": "#1E3A5F", "on": "#FFFFFF"},
+    "accent": {"main": "#C2410C", "on": "#FFFFFF"}
+  },
+  "split": {"neutral": 60, "secondary": 30, "accent": 10},
+  "pairs": [
+    {"fg": "neutral.text", "bg": "neutral.bg"},
+    {"fg": "neutral.text", "bg": "neutral.surface"},
+    {"fg": "secondary.on", "bg": "secondary.main"},
+    {"fg": "accent.on", "bg": "accent.main"},
+    {"fg": "accent.main", "bg": "neutral.bg"},
+    {"fg": "secondary.main", "bg": "neutral.bg"}
+  ],
+  "type": {
+    "heading": "system-ui, sans-serif",
+    "body": "system-ui, sans-serif",
+    "scale_px": [14, 16, 20, 28, 40, 56]
+  },
+  "spacing_px": [4, 8, 16, 24, 32, 48, 64],
+  "radius_px": 4
+}

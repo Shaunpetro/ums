@@ -1,0 +1,13 @@
+# .aider.conf.yml : Aider settings for Ubuveil UMS (kit 0.6.0). Keys follow Aider long option names.
+model: ollama_chat/qwen2.5-coder:7b
+edit-format: whole
+read:
+  - PROJECT-BRIEF.md
+  - PROJECT-MAP.md
+auto-commits: false
+git-commit-verify: true
+map-tokens: 1024
+check-update: false
+analytics-disable: true
+show-model-warnings: false
+gitignore: false

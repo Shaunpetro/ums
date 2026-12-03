@@ -1,5 +1,5 @@
 // Path: ums-app/src/pages/Dashboard.tsx
-// Purpose: Dynamic Dashboard pulling the 3 most recent files and displaying them prominently.
+// Purpose: Dynamic Dashboard pulling recent files and assigned tasks.
 
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
@@ -13,27 +13,48 @@ interface S3Object {
     last_modified: string | null;
 }
 
+interface Task {
+    id: string;
+    title: string;
+    status: string;
+    priority: string;
+    assignee_id: string;
+    due_date: string | null;
+    archived: boolean;
+}
+
 export default function Dashboard() {
     const { user } = useOutletContext<any>();
+    const orgId = (user?.org || '').replace(/ /g, '_');
     const [recentFiles, setRecentFiles] = useState<S3Object[]>([]);
+    const [myTasks, setMyTasks] = useState<Task[]>([]);
     const [loading, setLoading] = useState(true);
 
     useEffect(() => {
-        invoke<S3Object[]>('list_files', { prefix: `${user.path}/` })
-            .then((data) => {
-                const filesOnly = data
+        const fetchData = async () => {
+            try {
+                const files = await invoke<S3Object[]>('list_files', { prefix: `${user.path}/` });
+                const filesOnly = files
                     .filter(f => !f.is_folder && f.last_modified)
                     .sort((a, b) => new Date(b.last_modified!).getTime() - new Date(a.last_modified!).getTime())
-                    .slice(0, 3); 
-                
+                    .slice(0, 3);
                 setRecentFiles(filesOnly);
+
+                const rawTasks = await invoke<string>('read_tasks', { orgId });
+                const parsed = JSON.parse(rawTasks);
+                const activeAssigned = (parsed.tasks || [])
+                    .filter((t: Task) => t.assignee_id === user.id && t.status !== 'done' && !t.archived)
+                    .slice(0, 3);
+                setMyTasks(activeAssigned);
+
+            } catch (err) {
+                console.error("Failed to fetch dashboard data:", err);
+            } finally {
                 setLoading(false);
-            })
-            .catch((err) => {
-                console.error("Failed to fetch recent files:", err);
-                setLoading(false);
-            });
-    }, [user]);
+            }
+        };
+        fetchData();
+    }, [user, orgId]);
 
     const getFileVisuals = (fileName: string) => {
         const ext = fileName.split('.').pop()?.toLowerCase() || '';
@@ -66,7 +87,7 @@ export default function Dashboard() {
 
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '16px' }}>
                 
-                {/* REAL Recent Files Widget - Exactly 3 Files */}
+                {/* REAL Recent Files Widget */}
                 <div className="glass-panel" style={{ gridColumn: '1 / -1', padding: '24px' }}>
                     <div className="flex-between" style={{ borderBottom: '1px solid var(--ubv-border)', paddingBottom: '16px', marginBottom: '20px' }}>
                         <h3 style={{ fontSize: '20px', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -104,7 +125,32 @@ export default function Dashboard() {
                     </div>
                 </div>
 
-                {/* Active Tenders Widget (Mocked for now) */}
+                {/* My Tasks Widget (LIVE) */}
+                <div className="glass-panel" style={{ padding: '24px', display: 'flex', flexDirection: 'column' }}>
+                    <div className="flex-between" style={{ borderBottom: '1px solid var(--ubv-border)', paddingBottom: '12px', marginBottom: '16px' }}>
+                        <h3 style={{ fontSize: '18px', fontWeight: 500 }}>My Tasks</h3>
+                        <Link to="/tasks" className="text-btn" style={{ fontSize: '12px' }}>View All</Link>
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                        {myTasks.length === 0 ? (
+                            <div className="marker" style={{ padding: '12px', textAlign: 'center' }}>No active tasks assigned to you.</div>
+                        ) : (
+                            myTasks.map(task => (
+                                <div key={task.id} className="glass-panel" style={{ padding: '12px', background: 'rgba(128,128,128,0.05)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                    <div>
+                                        <div style={{ fontWeight: 500, fontSize: '14px' }}>{task.title}</div>
+                                        <div className="marker" style={{ fontSize: '11px' }}>
+                                            {task.due_date ? `Due: ${new Date(task.due_date).toLocaleDateString()}` : 'No due date'}
+                                        </div>
+                                    </div>
+                                    <span className={`badge ${task.priority === 'high' ? 'danger' : task.priority === 'medium' ? 'warning' : 'success'}`}>{task.priority}</span>
+                                </div>
+                            ))
+                        )}
+                    </div>
+                </div>
+
+                {/* Active Tenders Widget (Still Mocked) */}
                 <div className="glass-panel" style={{ padding: '24px', display: 'flex', flexDirection: 'column' }}>
                     <h3 style={{ fontSize: '18px', fontWeight: 500, borderBottom: '1px solid var(--ubv-border)', paddingBottom: '12px', marginBottom: '16px' }}>
                         Active Tenders
@@ -120,7 +166,7 @@ export default function Dashboard() {
                     </div>
                 </div>
 
-                {/* Invoice Tracker Widget (Mocked for now) */}
+                {/* Invoice Tracker Widget (Still Mocked) */}
                 <div className="glass-panel" style={{ padding: '24px', display: 'flex', flexDirection: 'column' }}>
                     <h3 style={{ fontSize: '18px', fontWeight: 500, borderBottom: '1px solid var(--ubv-border)', paddingBottom: '12px', marginBottom: '16px' }}>
                         Invoice Tracker
@@ -132,22 +178,6 @@ export default function Dashboard() {
                                 <div className="marker" style={{ fontSize: '11px' }}>R 45,000.00</div>
                             </div>
                             <span className="badge danger">Unsent</span>
-                        </div>
-                    </div>
-                </div>
-
-                {/* My Tasks Widget (Mocked for now) */}
-                <div className="glass-panel" style={{ padding: '24px', display: 'flex', flexDirection: 'column' }}>
-                    <h3 style={{ fontSize: '18px', fontWeight: 500, borderBottom: '1px solid var(--ubv-border)', paddingBottom: '12px', marginBottom: '16px' }}>
-                        My Tasks
-                    </h3>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                        <div className="glass-panel" style={{ padding: '12px', background: 'rgba(128,128,128,0.05)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                            <div>
-                                <div style={{ fontWeight: 500, fontSize: '14px' }}>Review Tender Docs</div>
-                                <div className="marker" style={{ fontSize: '11px' }}>Assigned to {user.name}</div>
-                            </div>
-                            <span className="badge danger">Today</span>
                         </div>
                     </div>
                 </div>

@@ -579,3 +579,77 @@ body.light-mode .form-input { background: rgba(255, 255, 255, 0.5); }
     from { transform: rotate(0deg); }
     to { transform: rotate(360deg); }
 }
+
+/* --- FULLCALENDAR BRAND OVERRIDES --- */
+.fc {
+    --fc-border-color: var(--ubv-border);
+    --fc-page-bg-color: transparent;
+    --fc-neutral-bg-color: rgba(128,128,128,0.05);
+    --fc-today-bg-color: rgba(235, 111, 101, 0.1);
+    --fc-event-bg-color: var(--ubv-bg-elevated);
+    --fc-event-border-color: var(--ubv-border);
+    --fc-event-text-color: var(--ubv-text-main);
+    font-family: var(--ubv-font);
+}
+
+/* Toolbar Headers */
+.fc .fc-toolbar-title {
+    color: var(--ubv-text-main);
+    font-size: 20px;
+    font-weight: 600;
+    text-transform: capitalize;
+}
+
+/* Buttons */
+.fc .fc-button {
+    background-color: transparent !important;
+    border: 1px solid var(--ubv-border) !important;
+    color: var(--ubv-text-main) !important;
+    font-weight: 500;
+    text-transform: capitalize;
+    box-shadow: none !important;
+    transition: all 0.2s ease;
+}
+.fc .fc-button:hover {
+    background-color: rgba(128,128,128,0.1) !important;
+}
+.fc .fc-button-active {
+    background-color: var(--ubv-brand-gradient-start) !important;
+    border-color: var(--ubv-brand-gradient-start) !important;
+    color: white !important;
+}
+
+/* Calendar Grid */
+.fc-theme-standard th {
+    color: var(--ubv-text-muted);
+    font-weight: 500;
+    font-size: 12px;
+    padding: 8px 0;
+    border-color: var(--ubv-border) !important;
+}
+.fc-theme-standard td {
+    border-color: var(--ubv-border) !important;
+}
+.fc .fc-daygrid-day-number {
+    color: var(--ubv-text-muted);
+    font-size: 13px;
+    padding: 8px;
+}
+.fc .fc-day-today .fc-daygrid-day-number {
+    color: var(--ubv-brand-gradient-start);
+    font-weight: 700;
+}
+
+/* Event Pills - dept colors are set inline via JS, so we only define shape and hover here */
+.fc-event {
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 12px;
+    font-weight: 500;
+    border-width: 0 !important;
+    color: var(--ubv-text-main) !important;
+}
+
+.fc-event:hover {
+    filter: brightness(1.15);
+}

@@ -1,0 +1,9 @@
+# .aider.model.settings.yml : fixes the context window so Ollama does not silently drop your rules
+- name: ollama_chat/qwen2.5-coder:7b
+  edit_format: whole
+  extra_params:
+    num_ctx: 16384
+- name: ollama_chat/deepseek-r1:8b
+  edit_format: whole
+  extra_params:
+    num_ctx: 16384

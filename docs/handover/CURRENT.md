@@ -1,12 +1,12 @@
 Path: docs/handover/CURRENT.md
 
-**Last handover:** `05b-auth-revocation.md`
+**Last handover:** `06-calendar-tasks.md`
 **Current branch:** `stage/02-installer-updates`
-**Current stage:** 05b - Auth Revocation (Closed)
-**Current work item:** Stage 05b is shipped as `v0.2.5` and verified on a secondary PC (Palesa). Auth foundation (05a + 05b) is locked.
-**Files edited this stage:** `lib.rs`, `AuthContext.tsx`, `AppShell.tsx`, `Cargo.toml`, `tauri.conf.json`, `CURRENT.md`, `BACKLOG.md`.
+**Current stage:** 06 - Calendar & Tasks (Closed)
+**Current work item:** Shipped as v0.2.8. Maker-Checker task workflow, local-first JSON syncing, and FullCalendar v6 integration are complete.
+**Files edited this stage:** `lib.rs`, `Tasks.tsx`, `Calendar.tsx`, `main.tsx`, `globals.css`, `CURRENT.md`, `BACKLOG.md`.
 **Blockers:** None.
-**Next action:** Choose next stage. Option A: Stage 05c (Auth Offline Hardening). Option B: Stage 06 (Calendar & Meetings).
+**Next action:** Start Stage 07 (Projects Pipeline Live Migration). See `BACKLOG.md` for outstanding debt.
 
 ## Rules for this file
 - Updated continuously, not at stage boundaries.

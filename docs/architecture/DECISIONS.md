@@ -484,3 +484,18 @@ Deployment to non-developer users occurs after Stage 05b. Stage 05c is hardening
 
 - Banking details within Company Profile are visible only to users with `admin:finance`. Users with only `admin:profile` can edit identity, compliance, and email templates but cannot see or edit banking. This is enforced in `CompanyProfile.tsx` by gating the banking section on `admin:finance`. No new `read:banking` capability is introduced; `admin:finance` alone gates both view and edit of banking.
 - Per DEC-058, this gating is part of loophole L9 mitigation (bank account details are sensitive financial data; read visibility should not be granted implicitly to all profile viewers).
+
+## DEC-060: UI-Based User Management & Provisioning
+
+**Decision:**
+User management will be moved from the CLI into the Company Settings UI.
+- **New Capability:** `admin:users` is introduced.
+- **Who has it:** `super_admin` (Shadrack), `devops_admin` (Petro), `pm` (Hector), and `finance_manager` (Marshall).
+- **Functionality:** Users with `admin:users` can view the team roster, create new users, assign roles, and suspend/revoke users directly from the UMS UI.
+- **Future Provisioning:** For Phase 1, adding a user will generate a temporary password (or direct database insert). Phase 2 will transition to email invites, allowing the user to set their own password on first login.
+
+**Reason:** To remove the bottleneck of developer-only user provisioning. Management needs the ability to onboard staff independently of DevOps.
+
+**Locked:** yes
+**Date:** 2026-11-30
+**Signed off by:** Shaunpetro (Approved)

@@ -14,3 +14,24 @@ Thumbs.db
 
 # Asset build outputs (source SVGs and src-tauri/icons/ ARE committed - see assets/README.md)
 assets/generated/
+# added by the Ubuveil kit
+docs/dev/DEV-GUIDE.md
+*.pem
+*.key
+*.keystore
+*.jks
+build/
+__pycache__/
+.venv/
+.aider.chat.history.md
+.aider.input.history
+.aider.tags.cache.v*/
+.aider.llm.history
+.preflight-history/
+
+# added by codemap.py
+.codemap/
+ADOPT-REVIEW-PROMPT-FULL.md
+
+# kit: generated on every start
+PROJECT-MAP.md
