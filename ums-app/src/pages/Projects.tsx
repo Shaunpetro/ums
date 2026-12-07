@@ -1,83 +1,739 @@
 // Path: ums-app/src/pages/Projects.tsx
-// Purpose: Full-page Kanban board for Project workflows.
+// Purpose: Live Projects Kanban with search, filter, sort, inline task creation, and archive.
 
-const COLUMNS = [
-    { id: 'todo', title: 'To Do', count: 2 },
-    { id: 'progress', title: 'In Progress', count: 1 },
-    { id: 'review', title: 'Review', count: 1 },
-    { id: 'done', title: 'Done', count: 1 }
+import { useEffect, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { useOutletContext } from 'react-router-dom';
+import { listen } from '@tauri-apps/api/event';
+import { DragDropContext, Droppable, Draggable, DropResult } from '@hello-pangea/dnd';
+import { Plus, Archive, X, Save, Trash2, RefreshCw, Building2, Search, CheckSquare, AlertTriangle, Clock } from 'lucide-react';
+import { useToast } from '../context/ToastContext';
+
+interface Project {
+    id: string;
+    name: string;
+    description: string;
+    status: string;
+    priority: string;
+    client_name: string;
+    project_manager_id: string;
+    start_date: string | null;
+    target_end_date: string | null;
+    created_by: string;
+    created_at: string;
+    updated_at: string;
+    archived: boolean;
+}
+
+interface RosterUser {
+    id: string;
+    name: string;
+    role: string;
+}
+
+interface Task {
+    id: string;
+    title: string;
+    description: string;
+    category: string;
+    status: string;
+    priority: string;
+    assignee_id: string;
+    created_by: string;
+    project_id: string | null;
+    due_date: string | null;
+    completed_at: string | null;
+    archived: boolean;
+    blocked_reason: string | null;
+    updated_at: string;
+}
+
+const AVATAR_COLORS = ['#EB6F65', '#4a3b6b', '#2BB673', '#F5AB82', '#6ee7a0', '#9B59B6', '#4B9CD3', '#D4A017'];
+
+const KANBAN_COLUMNS = [
+    { id: 'todo', title: 'To Do' },
+    { id: 'in_progress', title: 'In Progress' },
+    { id: 'review', title: 'Review' },
+    { id: 'done', title: 'Done' },
 ];
 
+type FilterKey = 'all' | 'active' | 'high' | 'overdue';
+type SortKey = 'newest' | 'priority' | 'due' | 'name';
+
 export default function Projects() {
+    const { user } = useOutletContext<any>();
+    const { toast } = useToast();
+    const orgId = (user?.org || '').replace(/ /g, '_');
+
+    const [projects, setProjects] = useState<Project[]>([]);
+    const [roster, setRoster] = useState<RosterUser[]>([]);
+    const [tasks, setTasks] = useState<Task[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [isRefreshing, setIsRefreshing] = useState(false);
+    const [showArchived, setShowArchived] = useState(false);
+
+    const [searchQuery, setSearchQuery] = useState('');
+    const [activeFilter, setActiveFilter] = useState<FilterKey>('all');
+    const [sortBy, setSortBy] = useState<SortKey>('newest');
+
+    const [isCreateOpen, setIsCreateOpen] = useState(false);
+    const [newProject, setNewProject] = useState({
+        name: '', description: '', client_name: '', priority: 'medium',
+        project_manager_id: '', start_date: '', target_end_date: ''
+    });
+
+    const [selectedProject, setSelectedProject] = useState<Project | null>(null);
+    const [editProject, setEditProject] = useState<Project | null>(null);
+    const [quickTask, setQuickTask] = useState({ title: '', assignee_id: '', due_date: '' });
+    const [addingTask, setAddingTask] = useState(false);
+
+    const fetchProjects = async (force = false) => {
+        if (force) setIsRefreshing(true);
+        try {
+            const raw = await invoke<string>('read_projects', { orgId, forceRefresh: force });
+            const parsed = JSON.parse(raw);
+            setProjects(parsed.projects || []);
+        } catch (err) {
+            toast(`Failed to load projects: ${err}`, 'error');
+        } finally {
+            setLoading(false);
+            if (force) setIsRefreshing(false);
+        }
+    };
+
+    const fetchRoster = async () => {
+        try {
+            const raw = await invoke<string>('fetch_autentico_users');
+            setRoster(JSON.parse(raw));
+        } catch (err) {
+            toast(`Failed to load users: ${err}`, 'error');
+        }
+    };
+
+    const fetchTasks = async () => {
+        try {
+            const raw = await invoke<string>('read_tasks', { orgId, forceRefresh: false });
+            const parsed = JSON.parse(raw);
+            setTasks(parsed.tasks || []);
+        } catch (err) {
+            console.error('Failed to load tasks', err);
+        }
+    };
+
+    useEffect(() => {
+        fetchProjects(false);
+        fetchRoster();
+        fetchTasks();
+
+        const unlisten = listen<string>('pipeline-updated', (event) => {
+            if (event.payload === 'projects') fetchProjects(false);
+            if (event.payload === 'tasks') fetchTasks();
+        });
+
+        return () => { unlisten.then(f => f()); };
+    }, [orgId]);
+
+    const saveProjects = async (updatedProjects: Project[]) => {
+        setProjects(updatedProjects);
+        try {
+            const payload = JSON.stringify({ schema_version: 1, projects: updatedProjects });
+            await invoke('write_projects', { orgId, projectsJson: payload });
+        } catch (err) {
+            toast('Failed to save projects', 'error');
+        }
+    };
+
+    const saveTasks = async (updatedTasks: Task[]) => {
+        setTasks(updatedTasks);
+        try {
+            const payload = JSON.stringify({ schema_version: 1, tasks: updatedTasks });
+            await invoke('write_tasks', { orgId, tasksJson: payload });
+        } catch (err) {
+            toast('Failed to save task', 'error');
+        }
+    };
+
+    const canWrite = ['super_admin', 'devops_admin', 'pm', 'pa'].includes(user.role);
+
+    const canEditProject = (project: Project) => {
+        return project.created_by === user.id || ['super_admin', 'devops_admin', 'pm'].includes(user.role);
+    };
+
+    const canDragProject = (_project: Project) => {
+        return canWrite;
+    };
+
+    const handleCreateProject = async () => {
+        if (!newProject.name) { toast('Project name is required', 'error'); return; }
+        if (!newProject.project_manager_id) { toast('Project manager is required', 'error'); return; }
+
+        const now = new Date().toISOString();
+        const project: Project = {
+            id: `prj-${Date.now()}`,
+            name: newProject.name,
+            description: newProject.description,
+            status: 'todo',
+            priority: newProject.priority,
+            client_name: newProject.client_name,
+            project_manager_id: newProject.project_manager_id,
+            start_date: newProject.start_date || null,
+            target_end_date: newProject.target_end_date || null,
+            created_by: user.id,
+            created_at: now,
+            updated_at: now,
+            archived: false,
+        };
+
+        await saveProjects([project, ...projects]);
+        setIsCreateOpen(false);
+        setNewProject({ name: '', description: '', client_name: '', priority: 'medium', project_manager_id: '', start_date: '', target_end_date: '' });
+        toast('Project created', 'success');
+    };
+
+    const handleSaveEdit = async () => {
+        if (!editProject) return;
+        const updated = projects.map(p => p.id === editProject.id ? { ...editProject, updated_at: new Date().toISOString() } : p);
+        await saveProjects(updated);
+        setSelectedProject(null);
+        setEditProject(null);
+        toast('Project updated', 'success');
+    };
+
+    const handleDelete = async () => {
+        if (!selectedProject || !canEditProject(selectedProject)) return;
+        if (!window.confirm('Delete this project permanently? Tasks linked to it will not be deleted.')) return;
+
+        await saveProjects(projects.filter(p => p.id !== selectedProject.id));
+        setSelectedProject(null);
+        setEditProject(null);
+        toast('Project deleted', 'success');
+    };
+
+    const handleArchiveToggle = async () => {
+        if (!selectedProject || !canEditProject(selectedProject)) return;
+        const updated = projects.map(p => p.id === selectedProject.id ? {
+            ...p,
+            archived: !p.archived,
+            updated_at: new Date().toISOString()
+        } : p);
+        await saveProjects(updated);
+        setSelectedProject(null);
+        setEditProject(null);
+        toast(selectedProject.archived ? 'Project unarchived' : 'Project archived', 'success');
+    };
+
+    const handleDragEnd = async (result: DropResult) => {
+        if (!result.destination) return;
+        if (result.destination.droppableId === result.source.droppableId) return;
+
+        const project = projects.find(p => p.id === result.draggableId);
+        if (!project) return;
+
+        if (!canDragProject(project)) {
+            toast('You do not have permission to move this project.', 'error');
+            return;
+        }
+
+        const newStatus = result.destination.droppableId;
+        const updated = projects.map(p => p.id === project.id ? {
+            ...p,
+            status: newStatus,
+            updated_at: new Date().toISOString()
+        } : p);
+
+        await saveProjects(updated);
+        toast(`Moved to ${newStatus.replace('_', ' ')}`, 'success');
+    };
+
+    const handleQuickAddTask = async () => {
+        if (!editProject) return;
+        if (!quickTask.title || !quickTask.assignee_id) {
+            toast('Task title and assignee are required', 'error');
+            return;
+        }
+        setAddingTask(true);
+        try {
+            const newTask: Task = {
+                id: `tsk-${Date.now()}`,
+                title: quickTask.title,
+                description: '',
+                category: 'project',
+                status: 'todo',
+                priority: 'medium',
+                assignee_id: quickTask.assignee_id,
+                created_by: user.id,
+                project_id: editProject.id,
+                due_date: quickTask.due_date ? new Date(quickTask.due_date).toISOString() : null,
+                completed_at: null,
+                archived: false,
+                blocked_reason: null,
+                updated_at: new Date().toISOString(),
+            };
+            await saveTasks([newTask, ...tasks]);
+            setQuickTask({ title: '', assignee_id: '', due_date: '' });
+            toast('Task added to project', 'success');
+        } finally {
+            setAddingTask(false);
+        }
+    };
+
+    const getUserName = (id: string) => {
+        const u = roster.find(r => r.id === id);
+        return u ? u.name : 'Unknown';
+    };
+
+    const getInitials = (id: string) => {
+        return getUserName(id).charAt(0).toUpperCase();
+    };
+
+    const getAvatarColor = (id: string) => {
+        let hash = 0;
+        for (let i = 0; i < id.length; i++) hash = id.charCodeAt(i) + ((hash << 5) - hash);
+        return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
+    };
+
+    const getLinkedTasks = (projectId: string) => {
+        return tasks.filter(t => t.project_id === projectId && !t.archived);
+    };
+
+    const getProjectProgress = (projectId: string) => {
+        const linked = getLinkedTasks(projectId);
+        if (linked.length === 0) return null;
+        const done = linked.filter(t => t.status === 'done').length;
+        return { done, total: linked.length, percent: Math.round((done / linked.length) * 100) };
+    };
+
+    const isOverdue = (dateStr: string | null) => {
+        if (!dateStr) return false;
+        const d = new Date(dateStr);
+        d.setHours(0, 0, 0, 0);
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+        return d < today;
+    };
+
+    const isSoon = (dateStr: string | null) => {
+        if (!dateStr) return false;
+        const d = new Date(dateStr);
+        const now = new Date();
+        const diff = d.getTime() - now.getTime();
+        const days = diff / (1000 * 60 * 60 * 24);
+        return days >= 0 && days <= 3;
+    };
+
+    const visibleProjects = projects.filter(p => showArchived ? p.archived : !p.archived);
+
+    const filteredProjects = visibleProjects
+        .filter(p => {
+            if (searchQuery) {
+                const q = searchQuery.toLowerCase();
+                if (!p.name.toLowerCase().includes(q) && !p.client_name.toLowerCase().includes(q)) return false;
+            }
+            if (activeFilter === 'active') return p.status !== 'done';
+            if (activeFilter === 'high') return p.priority === 'high';
+            if (activeFilter === 'overdue') return isOverdue(p.target_end_date) && p.status !== 'done';
+            return true;
+        })
+        .sort((a, b) => {
+            if (sortBy === 'priority') {
+                const order: Record<string, number> = { high: 0, medium: 1, low: 2 };
+                return (order[a.priority] ?? 1) - (order[b.priority] ?? 1);
+            }
+            if (sortBy === 'due') {
+                if (!a.target_end_date) return 1;
+                if (!b.target_end_date) return -1;
+                return new Date(a.target_end_date).getTime() - new Date(b.target_end_date).getTime();
+            }
+            if (sortBy === 'name') return a.name.localeCompare(b.name);
+            return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+        });
+
+    const projectsByStatus = KANBAN_COLUMNS.reduce((acc, col) => {
+        acc[col.id] = filteredProjects.filter(p => p.status === col.id);
+        return acc;
+    }, {} as Record<string, Project[]>);
+
+    const getStatusBadge = (status: string) => {
+        switch(status) {
+            case 'todo': return <span className="badge">To Do</span>;
+            case 'in_progress': return <span className="badge warning">In Progress</span>;
+            case 'review': return <span className="badge success">Review</span>;
+            case 'done': return <span className="badge success">Done</span>;
+            case 'blocked': return <span className="badge danger">Blocked</span>;
+            default: return <span className="badge">{status}</span>;
+        }
+    };
+
+    if (loading) return <div className="marker" style={{ padding: '48px' }}>Loading Projects...</div>;
+
     return (
         <div className="projects-page">
-            <div className="page-header" style={{ marginBottom: '24px' }}>
+            <div className="page-header flex-between" style={{ marginBottom: '24px' }}>
                 <div>
                     <h1 style={{ fontSize: '28px', fontWeight: 600, marginBottom: '4px' }}>Project Workflows</h1>
                     <p className="marker">Manage active pipelines, milestones, and deliverables.</p>
                 </div>
-                <button className="action-btn">New Project</button>
+                <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
+                    <button className="icon-btn" onClick={() => fetchProjects(true)} disabled={isRefreshing} title="Refresh from cloud">
+                        <RefreshCw size={16} className={isRefreshing ? 'spin' : ''} />
+                    </button>
+                    <button className={`outline-btn ${showArchived ? 'active' : ''}`} onClick={() => setShowArchived(!showArchived)} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <Archive size={16} /> {showArchived ? 'Show Active' : 'Show Archived'}
+                    </button>
+                    {canWrite && (
+                        <button className="action-btn" onClick={() => setIsCreateOpen(true)} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <Plus size={16} /> New Project
+                        </button>
+                    )}
+                </div>
             </div>
 
-            <div className="kanban-board">
-                {COLUMNS.map(col => (
-                    <div key={col.id} className="kanban-column">
-                        <div className="kanban-header">
-                            <span>{col.title}</span>
-                            <span className="badge">{col.count}</span>
+            {/* Filter Bar */}
+            <div className="glass-panel" style={{ padding: '12px 16px', marginBottom: '24px', display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
+                <div className="search-bar" style={{ flex: 1, minWidth: '200px', maxWidth: '400px', height: '36px' }}>
+                    <Search size={14} color="var(--ubv-text-muted)" style={{ marginRight: '8px', flexShrink: 0 }} />
+                    <input
+                        type="text"
+                        placeholder="Search projects or clients..."
+                        className="search-input"
+                        value={searchQuery}
+                        onChange={e => setSearchQuery(e.target.value)}
+                    />
+                </div>
+
+                <div style={{ display: 'flex', gap: '4px', background: 'rgba(128,128,128,0.1)', padding: '4px', borderRadius: '8px' }}>
+                    {(['all', 'active', 'high', 'overdue'] as FilterKey[]).map(f => (
+                        <button
+                            key={f}
+                            onClick={() => setActiveFilter(f)}
+                            className={`text-btn ${activeFilter === f ? 'active' : ''}`}
+                            style={{
+                                padding: '6px 12px',
+                                borderRadius: '6px',
+                                fontSize: '12px',
+                                background: activeFilter === f ? 'var(--ubv-bg-elevated)' : 'transparent',
+                                color: activeFilter === f ? 'var(--ubv-text-main)' : 'var(--ubv-text-muted)',
+                                textDecoration: 'none'
+                            }}
+                        >
+                            {f === 'all' ? 'All' : f === 'active' ? 'Active' : f === 'high' ? 'High Priority' : 'Overdue'}
+                        </button>
+                    ))}
+                </div>
+
+                <select
+                    className="form-input"
+                    value={sortBy}
+                    onChange={e => setSortBy(e.target.value as SortKey)}
+                    style={{ width: 'auto', padding: '8px 32px 8px 12px', fontSize: '12px', minWidth: '140px' }}
+                >
+                    <option value="newest">Sort: Newest</option>
+                    <option value="priority">Sort: Priority</option>
+                    <option value="due">Sort: Due Date</option>
+                    <option value="name">Sort: Name</option>
+                </select>
+            </div>
+
+            {isCreateOpen && (
+                <div className="glass-panel" style={{ padding: '24px', marginBottom: '24px', border: '1px solid var(--ubv-brand-gradient-start)' }}>
+                    <h3 style={{ fontSize: '18px', marginBottom: '16px' }}>Create New Project</h3>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '16px' }}>
+                        <div className="form-group">
+                            <label>Project Name</label>
+                            <input type="text" className="form-input" value={newProject.name} onChange={e => setNewProject({ ...newProject, name: e.target.value })} placeholder="e.g. North Shaft Expansion" />
                         </div>
-                        <div className="kanban-cards">
-                            {col.id === 'todo' && (
-                                <>
-                                    <div className="kanban-card">
-                                        <span className="badge warning" style={{ marginBottom: '8px' }}>High Priority</span>
-                                        <h4>Draft North Shaft Proposal</h4>
-                                        <div className="kanban-footer">
-                                            <span className="marker">Due Tomorrow</span>
-                                            <div className="mini-avatar" style={{ background: '#EB6F65' }}>P</div>
-                                        </div>
-                                    </div>
-                                    <div className="kanban-card">
-                                        <h4>Review Safety Protocols</h4>
-                                        <div className="kanban-footer">
-                                            <span className="marker">Due Oct 30</span>
-                                            <div className="mini-avatar" style={{ background: '#4a3b6b' }}>S</div>
-                                        </div>
-                                    </div>
-                                </>
-                            )}
-                            {col.id === 'progress' && (
-                                <div className="kanban-card">
-                                    <h4>Ventilation System Design</h4>
-                                    <div className="progress-bar"><div className="progress-fill" style={{ width: '60%' }}></div></div>
-                                    <div className="kanban-footer">
-                                        <span className="marker">60% Complete</span>
-                                        <div className="mini-avatar" style={{ background: '#2BB673' }}>A</div>
-                                    </div>
-                                </div>
-                            )}
-                            {col.id === 'review' && (
-                                <div className="kanban-card">
-                                    <h4>VSC Mining Invoice Q3</h4>
-                                    <div className="kanban-footer">
-                                        <span className="marker">Waiting on Client</span>
-                                        <div className="mini-avatar" style={{ background: '#F5AB82' }}>S</div>
-                                    </div>
-                                </div>
-                            )}
-                            {col.id === 'done' && (
-                                <div className="kanban-card" style={{ opacity: 0.6 }}>
-                                    <h4 style={{ textDecoration: 'line-through' }}>Site Survey</h4>
-                                    <div className="kanban-footer">
-                                        <span className="marker">Completed Oct 20</span>
-                                        <div className="mini-avatar" style={{ background: '#EB6F65' }}>P</div>
-                                    </div>
-                                </div>
-                            )}
+                        <div className="form-group">
+                            <label>Client</label>
+                            <input type="text" className="form-input" value={newProject.client_name} onChange={e => setNewProject({ ...newProject, client_name: e.target.value })} placeholder="e.g. Anglo American Platinum" />
+                        </div>
+                        <div className="form-group">
+                            <label>Priority</label>
+                            <select className="form-input" value={newProject.priority} onChange={e => setNewProject({ ...newProject, priority: e.target.value })}>
+                                <option value="low">Low</option>
+                                <option value="medium">Medium</option>
+                                <option value="high">High</option>
+                            </select>
+                        </div>
+                        <div className="form-group">
+                            <label>Project Manager</label>
+                            <select className="form-input" value={newProject.project_manager_id} onChange={e => setNewProject({ ...newProject, project_manager_id: e.target.value })}>
+                                <option value="">Select a user...</option>
+                                {roster.map(u => <option key={u.id} value={u.id}>{u.name} ({u.role})</option>)}
+                            </select>
+                        </div>
+                        <div className="form-group">
+                            <label>Start Date</label>
+                            <input type="date" className="form-input" value={newProject.start_date} onChange={e => setNewProject({ ...newProject, start_date: e.target.value })} />
+                        </div>
+                        <div className="form-group">
+                            <label>Target End Date</label>
+                            <input type="date" className="form-input" value={newProject.target_end_date} onChange={e => setNewProject({ ...newProject, target_end_date: e.target.value })} />
+                        </div>
+                        <div className="form-group" style={{ gridColumn: '1 / -1' }}>
+                            <label>Description</label>
+                            <textarea className="form-input" rows={2} value={newProject.description} onChange={e => setNewProject({ ...newProject, description: e.target.value })} />
                         </div>
                     </div>
-                ))}
-            </div>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                        <button className="outline-btn" onClick={() => setIsCreateOpen(false)}>Cancel</button>
+                        <button className="action-btn" onClick={handleCreateProject}>Create Project</button>
+                    </div>
+                </div>
+            )}
+
+            <DragDropContext onDragEnd={handleDragEnd}>
+                <div className="kanban-board">
+                    {KANBAN_COLUMNS.map(col => (
+                        <Droppable droppableId={col.id} key={col.id}>
+                            {(provided, snapshot) => (
+                                <div
+                                    className="kanban-column"
+                                    ref={provided.innerRef}
+                                    {...provided.droppableProps}
+                                    style={{
+                                        background: snapshot.isDraggingOver ? 'rgba(235, 111, 101, 0.08)' : undefined,
+                                        borderColor: snapshot.isDraggingOver ? 'var(--ubv-brand-gradient-start)' : undefined,
+                                        transition: 'background 0.2s ease, border-color 0.2s ease'
+                                    }}
+                                >
+                                    <div className="kanban-header">
+                                        {col.title}
+                                        <span className="badge">{projectsByStatus[col.id]?.length || 0}</span>
+                                    </div>
+                                    <div className="kanban-cards">
+                                        {(projectsByStatus[col.id] || []).map((project, index) => {
+                                            const editable = canDragProject(project);
+                                            const progress = getProjectProgress(project.id);
+                                            const overdue = isOverdue(project.target_end_date);
+                                            const soon = isSoon(project.target_end_date);
+                                            return (
+                                                <Draggable draggableId={project.id} index={index} key={project.id} isDragDisabled={!editable}>
+                                                    {(provided) => (
+                                                        <div
+                                                            className="kanban-card"
+                                                            ref={provided.innerRef}
+                                                            {...provided.draggableProps}
+                                                            {...provided.dragHandleProps}
+                                                            onClick={() => { setSelectedProject(project); setEditProject(project); }}
+                                                            style={{
+                                                                ...provided.draggableProps.style,
+                                                                borderLeft: project.priority === 'high' ? '3px solid var(--ubv-danger)' : project.priority === 'medium' ? '3px solid var(--ubv-warning)' : '3px solid var(--ubv-border)',
+                                                                cursor: editable ? 'grab' : 'not-allowed',
+                                                                opacity: project.status === 'done' ? 0.6 : editable ? 1 : 0.8,
+                                                                borderTop: overdue ? '1px solid var(--ubv-danger)' : undefined,
+                                                            }}
+                                                        >
+                                                            <h4 style={{ textDecoration: project.status === 'done' ? 'line-through' : 'none' }}>{project.name}</h4>
+                                                            {project.client_name && (
+                                                                <div className="marker" style={{ fontSize: '11px', marginTop: '6px', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                                                    <Building2 size={10} /> {project.client_name}
+                                                                </div>
+                                                            )}
+                                                            {progress && (
+                                                                <div style={{ marginBottom: '8px' }}>
+                                                                    <div className="progress-bar" style={{ marginBottom: '4px' }}>
+                                                                        <div className="progress-fill" style={{ width: `${progress.percent}%` }}></div>
+                                                                    </div>
+                                                                    <span className="marker" style={{ fontSize: '10px' }}>{progress.done}/{progress.total} tasks ({progress.percent}%)</span>
+                                                                </div>
+                                                            )}
+                                                            <div className="kanban-footer">
+                                                                <span className={`badge ${project.priority === 'high' ? 'danger' : project.priority === 'medium' ? 'warning' : 'success'}`}>{project.priority}</span>
+                                                                <div className="mini-avatar" style={{ background: getAvatarColor(project.project_manager_id), width: '24px', height: '24px', fontSize: '11px' }}>
+                                                                    {getInitials(project.project_manager_id)}
+                                                                </div>
+                                                            </div>
+                                                            {project.target_end_date && (
+                                                                <div className="marker" style={{ fontSize: '10px', marginTop: '8px', color: overdue ? 'var(--ubv-danger)' : soon ? 'var(--ubv-warning)' : undefined }}>
+                                                                    {overdue ? 'Overdue: ' : 'Due: '}
+                                                                    {new Date(project.target_end_date).toLocaleDateString('en-ZA', { day: 'numeric', month: 'short' })}
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    )}
+                                                </Draggable>
+                                            );
+                                        })}
+                                        {provided.placeholder}
+                                        {(projectsByStatus[col.id] || []).length === 0 && !snapshot.isDraggingOver && (
+                                            <div className="marker" style={{ fontSize: '11px', textAlign: 'center', padding: '16px', opacity: 0.5 }}>
+                                                No projects
+                                            </div>
+                                        )}
+                                    </div>
+                                </div>
+                            )}
+                        </Droppable>
+                    ))}
+                </div>
+            </DragDropContext>
+
+            {selectedProject && editProject && (
+                <div className="modal-overlay open" onClick={() => { setSelectedProject(null); setEditProject(null); }} style={{ zIndex: 99999 }}>
+                    <div className="modal-content glass-panel" onClick={e => e.stopPropagation()} style={{ maxWidth: '800px', width: '90vw' }}>
+                        <div className="modal-header">
+                            <h2 className="modal-title">Project Details</h2>
+                            <button className="modal-close" onClick={() => { setSelectedProject(null); setEditProject(null); }}><X size={20} /></button>
+                        </div>
+
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', marginTop: '16px', maxHeight: '65vh', overflowY: 'auto' }}>
+                            <div className="form-group">
+                                <label>Project Name</label>
+                                <input type="text" className="form-input" value={editProject.name} onChange={e => setEditProject({ ...editProject, name: e.target.value })} disabled={!canEditProject(editProject)} />
+                            </div>
+
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
+                                <div className="form-group">
+                                    <label>Client</label>
+                                    <input type="text" className="form-input" value={editProject.client_name} onChange={e => setEditProject({ ...editProject, client_name: e.target.value })} disabled={!canEditProject(editProject)} />
+                                </div>
+                                <div className="form-group">
+                                    <label>Project Manager</label>
+                                    <select className="form-input" value={editProject.project_manager_id} onChange={e => setEditProject({ ...editProject, project_manager_id: e.target.value })} disabled={!canEditProject(editProject)}>
+                                        {roster.map(u => <option key={u.id} value={u.id}>{u.name} ({u.role})</option>)}
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '16px' }}>
+                                <div className="form-group">
+                                    <label>Status</label>
+                                    <select className="form-input" value={editProject.status} onChange={e => setEditProject({ ...editProject, status: e.target.value })} disabled={!canDragProject(editProject)}>
+                                        <option value="todo">To Do</option>
+                                        <option value="in_progress">In Progress</option>
+                                        <option value="review">Review</option>
+                                        <option value="done">Done</option>
+                                    </select>
+                                </div>
+                                <div className="form-group">
+                                    <label>Priority</label>
+                                    <select className="form-input" value={editProject.priority} onChange={e => setEditProject({ ...editProject, priority: e.target.value })} disabled={!canEditProject(editProject)}>
+                                        <option value="low">Low</option>
+                                        <option value="medium">Medium</option>
+                                        <option value="high">High</option>
+                                    </select>
+                                </div>
+                                <div className="form-group">
+                                    <label>Target End Date</label>
+                                    <input type="date" className="form-input" value={editProject.target_end_date ? editProject.target_end_date.slice(0, 10) : ''} onChange={e => setEditProject({ ...editProject, target_end_date: e.target.value || null })} disabled={!canEditProject(editProject)} />
+                                </div>
+                            </div>
+
+                            <div className="form-group">
+                                <label>Description</label>
+                                <textarea className="form-input" rows={2} value={editProject.description} onChange={e => setEditProject({ ...editProject, description: e.target.value })} disabled={!canEditProject(editProject)} />
+                            </div>
+
+                            {/* Linked Tasks Section */}
+                            <div className="glass-panel" style={{ padding: '16px', background: 'rgba(128,128,128,0.05)' }}>
+                                <div className="flex-between" style={{ marginBottom: '12px' }}>
+                                    <div className="marker" style={{ fontSize: '11px', textTransform: 'uppercase', fontWeight: 600 }}>
+                                        Linked Tasks ({getLinkedTasks(editProject.id).length})
+                                    </div>
+                                    {(() => {
+                                        const progress = getProjectProgress(editProject.id);
+                                        if (!progress) return null;
+                                        return <span className="marker" style={{ fontSize: '11px' }}>{progress.done}/{progress.total} done</span>;
+                                    })()}
+                                </div>
+
+                                {getLinkedTasks(editProject.id).length === 0 ? (
+                                    <div className="marker" style={{ fontSize: '12px', textAlign: 'center', padding: '12px' }}>
+                                        No tasks linked to this project yet.
+                                    </div>
+                                ) : (
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '12px' }}>
+                                        {getLinkedTasks(editProject.id).map(task => {
+                                            const Icon = task.status === 'done' ? CheckSquare : task.status === 'blocked' ? AlertTriangle : Clock;
+                                            const iconColor = task.status === 'done' ? 'var(--ubv-success)' : task.status === 'blocked' ? 'var(--ubv-danger)' : 'var(--ubv-text-muted)';
+                                            return (
+                                                <div key={task.id} className="glass-panel" style={{ padding: '8px 12px', background: 'rgba(0,0,0,0.15)', display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                                    <Icon size={12} color={iconColor} />
+                                                    <div style={{ flex: 1, fontSize: '12px', textDecoration: task.status === 'done' ? 'line-through' : 'none', opacity: task.status === 'done' ? 0.6 : 1 }}>
+                                                        {task.title}
+                                                    </div>
+                                                    <span className="marker" style={{ fontSize: '10px' }}>{getUserName(task.assignee_id)}</span>
+                                                    {getStatusBadge(task.status)}
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                )}
+
+                                {/* Quick Add Task */}
+                                {canWrite && (
+                                    <div style={{ borderTop: '1px solid var(--ubv-border)', paddingTop: '12px', display: 'grid', gridTemplateColumns: '2fr 1fr 1fr auto', gap: '8px', alignItems: 'end' }}>
+                                        <div className="form-group" style={{ marginBottom: 0 }}>
+                                            <label style={{ fontSize: '11px' }}>New Task</label>
+                                            <input
+                                                type="text"
+                                                className="form-input"
+                                                placeholder="Task title..."
+                                                value={quickTask.title}
+                                                onChange={e => setQuickTask({ ...quickTask, title: e.target.value })}
+                                                style={{ padding: '8px 12px', fontSize: '12px' }}
+                                            />
+                                        </div>
+                                        <div className="form-group" style={{ marginBottom: 0 }}>
+                                            <label style={{ fontSize: '11px' }}>Assignee</label>
+                                            <select
+                                                className="form-input"
+                                                value={quickTask.assignee_id}
+                                                onChange={e => setQuickTask({ ...quickTask, assignee_id: e.target.value })}
+                                                style={{ padding: '8px 12px', fontSize: '12px' }}
+                                            >
+                                                <option value="">Select...</option>
+                                                {roster.map(u => <option key={u.id} value={u.id}>{u.name}</option>)}
+                                            </select>
+                                        </div>
+                                        <div className="form-group" style={{ marginBottom: 0 }}>
+                                            <label style={{ fontSize: '11px' }}>Due</label>
+                                            <input
+                                                type="date"
+                                                className="form-input"
+                                                value={quickTask.due_date}
+                                                onChange={e => setQuickTask({ ...quickTask, due_date: e.target.value })}
+                                                style={{ padding: '8px 12px', fontSize: '12px' }}
+                                            />
+                                        </div>
+                                        <button
+                                            className="action-btn"
+                                            onClick={handleQuickAddTask}
+                                            disabled={addingTask}
+                                            style={{ padding: '8px 14px', fontSize: '12px', marginBottom: '16px' }}
+                                        >
+                                            {addingTask ? '...' : 'Add'}
+                                        </button>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '16px', borderTop: '1px solid var(--ubv-border)', paddingTop: '16px' }}>
+                            <div style={{ display: 'flex', gap: '8px' }}>
+                                {canEditProject(selectedProject) && (
+                                    <>
+                                        <button className="outline-btn" onClick={handleArchiveToggle} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                            <Archive size={16} /> {selectedProject.archived ? 'Unarchive' : 'Archive'}
+                                        </button>
+                                        <button className="outline-btn" onClick={handleDelete} style={{ color: 'var(--ubv-danger)', borderColor: 'var(--ubv-danger)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                            <Trash2 size={16} /> Delete
+                                        </button>
+                                    </>
+                                )}
+                            </div>
+                            <div style={{ display: 'flex', gap: '12px' }}>
+                                <button className="outline-btn" onClick={() => { setSelectedProject(null); setEditProject(null); }}>Close</button>
+                                {canEditProject(selectedProject) && (
+                                    <button className="action-btn" onClick={handleSaveEdit} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                        <Save size={16} /> Save Changes
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     );
 }

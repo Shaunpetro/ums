@@ -1,5 +1,5 @@
 // Path: ums-app/src-tauri/src/lib.rs
-// Purpose: Tauri backend with 1-hour batch sync queue, tray menu, keyring credentials, caching, file logging, DevTools command, and Autentico-backed authentication.
+// Purpose: Tauri backend with 1-hour batch sync queue, tray menu, keyring credentials, caching, file logging, DevTools command, Autentico-backed authentication, and live JSON pipelines (Tasks, Calendar, Projects).
 
 mod rbac;
 
@@ -106,7 +106,7 @@ pub enum SyncMode {
 pub struct AppState {
     pub watchers: Mutex<HashMap<String, notify::RecommendedWatcher>>,
     pub pending_uploads: Mutex<HashMap<String, (PathBuf, Instant)>>,
-    pub pending_json_writes: Mutex<HashMap<String, String>>, // Queue for Tasks/Calendar
+    pub pending_json_writes: Mutex<HashMap<String, String>>,
     pub sync_mode: Mutex<SyncMode>,
 }
 
@@ -402,7 +402,7 @@ async fn flush_pending_json(app: tauri::AppHandle, state: State<'_, AppState>) {
             match client.put_object().bucket(&bucket).key(&key).body(body).content_type("application/json").send().await {
                 Ok(_) => {
                     log(&format!("Synced JSON: {}", key));
-                    // Update meta so the poller does not re-download this file
+                    // Update meta timestamp so the hourly poller does not re-download this file.
                     if let Ok(head) = client.head_object().bucket(&bucket).key(&key).send().await {
                         if let Some(lm) = head.last_modified() {
                             let parts: Vec<&str> = key.split('/').collect();
@@ -1225,8 +1225,8 @@ pub struct Task {
     pub due_date: Option<String>,
     pub completed_at: Option<String>,
     pub archived: bool,
-    pub blocked_reason: Option<String>, // NEW
-    pub updated_at: String,             // NEW
+    pub blocked_reason: Option<String>,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1257,9 +1257,10 @@ async fn read_tasks(app: tauri::AppHandle, org_id: String, force_refresh: bool) 
                 std::fs::write(&local_path, &json).map_err(|e| e.to_string())?;
                 if let Some(lm) = lm { let _ = std::fs::write(&meta_path, lm); }
             }
-            // File does not exist in the cloud yet: start empty
+            // File does not exist in the cloud yet: start empty and cache it locally
             Err(e) if e.as_service_error().map_or(false, |se| se.is_no_such_key()) => {
                 json = r#"{"schema_version":1,"tasks":[]}"#.to_string();
+                let _ = std::fs::write(&local_path, &json);
             }
             // Any other failure: report it and leave the local cache alone
             Err(e) => return Err(format_s3_error(e)),
@@ -1335,12 +1336,21 @@ pub struct CalendarEvent {
     pub start_time: String,
     pub end_time: String,
     pub all_day: bool,
+    #[serde(default = "default_location_type")]
+    pub location_type: String,
+    #[serde(default)]
     pub location: String,
+    #[serde(default)]
+    pub meeting_link: String,
+    #[serde(default)]
+    pub meeting_notes: String,
     pub dept: String,
     pub created_by: String,
     pub attendees: Vec<String>,
     pub recurrence: Option<String>,
 }
+
+fn default_location_type() -> String { "tbd".to_string() }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CalendarData {
@@ -1371,9 +1381,11 @@ async fn read_calendar(app: tauri::AppHandle, org_id: String, force_refresh: boo
             if let Some(lm) = lm { let _ = std::fs::write(&meta_path, lm); }
             json
         }
-        // File does not exist in the cloud yet: start empty
+        // File does not exist in the cloud yet: start empty and cache it locally
         Err(e) if e.as_service_error().map_or(false, |se| se.is_no_such_key()) => {
-            r#"{"schema_version":1,"events":[]}"#.to_string()
+            let json = r#"{"schema_version":1,"events":[]}"#.to_string();
+            let _ = std::fs::write(&local_path, &json);
+            json
         }
         // Any other failure: report it and leave the local cache alone
         Err(e) => return Err(format_s3_error(e)),
@@ -1390,6 +1402,76 @@ async fn write_calendar(app: tauri::AppHandle, state: State<'_, AppState>, org_i
     let mut queue = state.pending_json_writes.lock().unwrap();
     queue.insert(format!("{}/shared/calendar/events.json", org_id), calendar_json);
     let _ = app.emit("sync-status", serde_json::json!({ "status": "pending", "message": "Calendar changes queued for sync." }));
+
+    Ok(())
+}
+
+// --- PROJECTS PIPELINE (Stage 08) ---
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub status: String,
+    pub priority: String,
+    pub client_name: String,
+    pub project_manager_id: String,
+    pub start_date: Option<String>,
+    pub target_end_date: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub archived: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ProjectsData {
+    pub schema_version: i32,
+    pub projects: Vec<Project>,
+}
+
+#[tauri::command]
+async fn read_projects(app: tauri::AppHandle, org_id: String, force_refresh: bool) -> Result<String, String> {
+    let local_path = get_shared_json_path(&app, &org_id, "projects.json");
+    let meta_path = get_json_meta_path(&app, &org_id, "projects.json");
+
+    let mut json = if !force_refresh && local_path.exists() {
+        std::fs::read_to_string(&local_path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    if json.is_empty() {
+        let (client, bucket) = get_s3_client().await?;
+        let key = format!("{}/shared/projects/projects.json", org_id);
+        match client.get_object().bucket(&bucket).key(&key).send().await {
+            Ok(resp) => {
+                let lm = resp.last_modified().map(|t| t.to_string());
+                let bytes = resp.body.collect().await.map_err(|e| e.to_string())?.into_bytes();
+                json = String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())?;
+                std::fs::write(&local_path, &json).map_err(|e| e.to_string())?;
+                if let Some(lm) = lm { let _ = std::fs::write(&meta_path, lm); }
+            }
+            Err(e) if e.as_service_error().map_or(false, |se| se.is_no_such_key()) => {
+                json = r#"{"schema_version":1,"projects":[]}"#.to_string();
+                let _ = std::fs::write(&local_path, &json);
+            }
+            Err(e) => return Err(format_s3_error(e)),
+        }
+    }
+
+    Ok(json)
+}
+
+#[tauri::command]
+async fn write_projects(app: tauri::AppHandle, state: State<'_, AppState>, org_id: String, projects_json: String) -> Result<(), String> {
+    let local_path = get_shared_json_path(&app, &org_id, "projects.json");
+    std::fs::write(&local_path, &projects_json).map_err(|e| e.to_string())?;
+
+    let mut queue = state.pending_json_writes.lock().unwrap();
+    queue.insert(format!("{}/shared/projects/projects.json", org_id), projects_json);
+    let _ = app.emit("sync-status", serde_json::json!({ "status": "pending", "message": "Project changes queued for sync." }));
 
     Ok(())
 }
@@ -1427,7 +1509,8 @@ pub fn run() {
             get_company_profile, save_company_profile, check_compliance_alerts, upload_compliance_doc,
             autentico_login, autentico_logout, autentico_validate, autentico_refresh, get_cached_user,
             read_tasks, write_tasks, fetch_autentico_users,
-            read_calendar, write_calendar
+            read_calendar, write_calendar,
+            read_projects, write_projects
         ])
         .setup(|app| {
             log("UMS backend ready");
@@ -1463,7 +1546,6 @@ pub fn run() {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     let state = flush_handle.state::<AppState>();
                     
-                    // Flush JSON (Tasks/Calendar) immediately if they exist
                     let has_json = {
                         let guard = state.pending_json_writes.lock().unwrap();
                         !guard.is_empty()
@@ -1472,7 +1554,6 @@ pub fn run() {
                         flush_pending_json(flush_handle.clone(), flush_handle.state::<AppState>()).await;
                     }
 
-                    // Flush Files only if they are older than 1 hour
                     let mut to_flush = Vec::new();
                     {
                         let mut guard = state.pending_uploads.lock().unwrap();
@@ -1498,13 +1579,12 @@ pub fn run() {
                 }
             });
 
-            // Hourly Multi-User Sync Poller
+            // Hourly Multi-User Sync Poller (tasks, calendar, projects)
             let poll_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(3600)).await;
 
-                    // Skip this cycle if there are pending local writes
                     let has_pending = {
                         let state = poll_handle.state::<AppState>();
                         let guard = state.pending_json_writes.lock().unwrap();
@@ -1529,6 +1609,7 @@ pub fn run() {
                     for (file_name, s3_path, event) in [
                         ("tasks.json", "tasks/tasks.json", "tasks"),
                         ("events.json", "calendar/events.json", "calendar"),
+                        ("projects.json", "projects/projects.json", "projects"),
                     ] {
                         let key = format!("{}/shared/{}", org_id, s3_path);
                         let head = match client.head_object().bucket(&bucket).key(&key).send().await {
@@ -1558,7 +1639,6 @@ pub fn run() {
                         };
                         if serde_json::from_str::<serde_json::Value>(&json).is_err() { continue; }
 
-                        // The user may have saved while we were downloading
                         let queued = {
                             let state = poll_handle.state::<AppState>();
                             let guard = state.pending_json_writes.lock().unwrap();

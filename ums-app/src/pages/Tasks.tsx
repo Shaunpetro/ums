@@ -1,5 +1,5 @@
 // Path: ums-app/src/pages/Tasks.tsx
-// Purpose: Live Task management with Maker-Checker workflow, metrics, analytics, kanban drag-drop, and hourly sync.
+// Purpose: Live Task management with Maker-Checker workflow, metrics, analytics, kanban drag-drop, project linking, and hourly sync.
 
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
@@ -18,6 +18,7 @@ interface Task {
     priority: string;
     assignee_id: string;
     created_by: string;
+    project_id: string | null;
     due_date: string | null;
     completed_at: string | null;
     archived: boolean;
@@ -29,6 +30,11 @@ interface RosterUser {
     id: string;
     name: string;
     role: string;
+}
+
+interface ProjectStub {
+    id: string;
+    name: string;
 }
 
 const AVATAR_COLORS = ['#EB6F65', '#4a3b6b', '#2BB673', '#F5AB82', '#6ee7a0', '#9B59B6', '#4B9CD3', '#D4A017'];
@@ -48,6 +54,7 @@ export default function Tasks() {
 
     const [tasks, setTasks] = useState<Task[]>([]);
     const [roster, setRoster] = useState<RosterUser[]>([]);
+    const [projects, setProjects] = useState<ProjectStub[]>([]);
     const [loading, setLoading] = useState(true);
     const [isRefreshing, setIsRefreshing] = useState(false);
     const [viewMode, setViewMode] = useState<'list' | 'board'>(() => {
@@ -56,7 +63,7 @@ export default function Tasks() {
     const [showArchived, setShowArchived] = useState(false);
 
     const [isCreateOpen, setIsCreateOpen] = useState(false);
-    const [newTask, setNewTask] = useState({ title: '', category: 'office', priority: 'medium', assignee_id: '', due_date: '' });
+    const [newTask, setNewTask] = useState({ title: '', category: 'office', priority: 'medium', assignee_id: '', due_date: '', project_id: '' });
 
     const [selectedTask, setSelectedTask] = useState<Task | null>(null);
     const [editTask, setEditTask] = useState<Task | null>(null);
@@ -88,12 +95,24 @@ export default function Tasks() {
         }
     };
 
+    const fetchProjects = async () => {
+        try {
+            const raw = await invoke<string>('read_projects', { orgId, forceRefresh: false });
+            const parsed = JSON.parse(raw);
+            setProjects((parsed.projects || []).filter((p: any) => !p.archived).map((p: any) => ({ id: p.id, name: p.name })));
+        } catch (err) {
+            console.error('Failed to load projects', err);
+        }
+    };
+
     useEffect(() => {
         fetchTasks(false);
         fetchRoster();
+        fetchProjects();
 
         const unlisten = listen<string>('pipeline-updated', (event) => {
             if (event.payload === 'tasks') fetchTasks(false);
+            if (event.payload === 'projects') fetchProjects();
         });
 
         return () => { unlisten.then(f => f()); };
@@ -129,6 +148,10 @@ export default function Tasks() {
             toast('Title and Assignee are required', 'error');
             return;
         }
+        if (newTask.category === 'project' && !newTask.project_id) {
+            toast('Please select a project for this Project Task', 'error');
+            return;
+        }
 
         const task: Task = {
             id: `tsk-${Date.now()}`,
@@ -139,6 +162,7 @@ export default function Tasks() {
             priority: newTask.priority,
             assignee_id: newTask.assignee_id,
             created_by: user.id,
+            project_id: newTask.category === 'project' ? newTask.project_id : null,
             due_date: newTask.due_date ? new Date(newTask.due_date).toISOString() : null,
             completed_at: null,
             archived: false,
@@ -149,7 +173,7 @@ export default function Tasks() {
         const updated = [task, ...tasks];
         await saveTasks(updated);
         setIsCreateOpen(false);
-        setNewTask({ title: '', category: 'office', priority: 'medium', assignee_id: '', due_date: '' });
+        setNewTask({ title: '', category: 'office', priority: 'medium', assignee_id: '', due_date: '', project_id: '' });
 
         if (task.assignee_id !== user.id) {
             toast(`Task assigned to ${getUserName(task.assignee_id)}`, 'success');
@@ -237,6 +261,12 @@ export default function Tasks() {
         return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
     };
 
+    const getProjectName = (projectId: string | null) => {
+        if (!projectId) return null;
+        const p = projects.find(pr => pr.id === projectId);
+        return p ? p.name : null;
+    };
+
     const isToday = (dateStr: string | null) => {
         if (!dateStr) return false;
         const d = new Date(dateStr);
@@ -264,7 +294,6 @@ export default function Tasks() {
     const visibleTasks = tasks.filter(canSee);
     const filteredTasks = visibleTasks.filter(t => showArchived ? t.archived : (!t.archived && t.status !== 'done'));
 
-    // Metrics
     const activeTasks = visibleTasks.filter(t => !t.archived && t.status !== 'done');
     const dueToday = activeTasks.filter(t => isToday(t.due_date)).length;
     const overdue = activeTasks.filter(t => isOverdue(t.due_date)).length;
@@ -324,7 +353,6 @@ export default function Tasks() {
 
     if (loading) return <div className="marker" style={{ padding: '48px' }}>Loading Tasks...</div>;
 
-    // Board filters - show all non-archived tasks in their respective status columns
     const boardTasks = visibleTasks.filter(t => !t.archived);
     const tasksByStatus = KANBAN_COLUMNS.reduce((acc, col) => {
         acc[col.id] = boardTasks.filter(t => t.status === col.id);
@@ -380,11 +408,25 @@ export default function Tasks() {
                         </div>
                         <div className="form-group">
                             <label>Category</label>
-                            <select className="form-input" value={newTask.category} onChange={e => setNewTask({ ...newTask, category: e.target.value })}>
+                            <select className="form-input" value={newTask.category} onChange={e => setNewTask({ ...newTask, category: e.target.value, project_id: e.target.value === 'office' ? '' : newTask.project_id })}>
                                 <option value="office">Office Task</option>
                                 <option value="project">Project Task</option>
                             </select>
                         </div>
+                        {newTask.category === 'project' && (
+                            <div className="form-group" style={{ gridColumn: '1 / -1' }}>
+                                <label>Project</label>
+                                <select className="form-input" value={newTask.project_id} onChange={e => setNewTask({ ...newTask, project_id: e.target.value })}>
+                                    <option value="">Select a project...</option>
+                                    {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                                </select>
+                                {projects.length === 0 && (
+                                    <span className="marker" style={{ fontSize: '11px', color: 'var(--ubv-warning)', marginTop: '4px' }}>
+                                        No projects yet. Create one from the Projects page first.
+                                    </span>
+                                )}
+                            </div>
+                        )}
                         <div className="form-group">
                             <label>Assign To</label>
                             <select className="form-input" value={newTask.assignee_id} onChange={e => setNewTask({ ...newTask, assignee_id: e.target.value })}>
@@ -407,27 +449,32 @@ export default function Tasks() {
             {viewMode === 'list' && (
                 <div className="glass-panel" style={{ overflow: 'hidden' }}>
                     <div className="task-list">
-                        {filteredTasks.map(task => (
-                            <div key={task.id} className="task-item" style={{ cursor: 'pointer', opacity: task.status === 'done' ? 0.5 : 1 }} onClick={() => { setSelectedTask(task); setEditTask(task); }}>
-                                <div className="mini-avatar" style={{ background: getAvatarColor(task.assignee_id), width: '32px', height: '32px', fontSize: '13px' }}>
-                                    {getInitials(task.assignee_id)}
+                        {filteredTasks.map(task => {
+                            const projectName = getProjectName(task.project_id);
+                            return (
+                                <div key={task.id} className="task-item" style={{ cursor: 'pointer', opacity: task.status === 'done' ? 0.5 : 1 }} onClick={() => { setSelectedTask(task); setEditTask(task); }}>
+                                    <div className="mini-avatar" style={{ background: getAvatarColor(task.assignee_id), width: '32px', height: '32px', fontSize: '13px' }}>
+                                        {getInitials(task.assignee_id)}
+                                    </div>
+                                    <div className="task-content">
+                                        <h4 style={{ textDecoration: task.status === 'done' ? 'line-through' : 'none', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                            {task.title}
+                                            {task.category === 'project' ? <Briefcase size={12} color="var(--ubv-brand-gradient-start)" /> : <AlertTriangle size={12} color="var(--ubv-warning)" />}
+                                        </h4>
+                                        <span className="marker">
+                                            {getUserName(task.assignee_id)}
+                                            {projectName && <span style={{ marginLeft: '8px', color: 'var(--ubv-brand-gradient-start)' }}>• {projectName}</span>}
+                                            {task.due_date && ` | Due: ${new Date(task.due_date).toLocaleDateString()}`}
+                                            {task.status === 'blocked' && <span style={{ color: 'var(--ubv-danger)', marginLeft: '8px', fontWeight: 600 }}>Blocked: {task.blocked_reason}</span>}
+                                        </span>
+                                    </div>
+                                    <div className="task-meta" style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                                        {getStatusBadge(task.status)}
+                                        <span className={`badge ${task.priority === 'high' ? 'danger' : task.priority === 'medium' ? 'warning' : 'success'}`}>{task.priority}</span>
+                                    </div>
                                 </div>
-                                <div className="task-content">
-                                    <h4 style={{ textDecoration: task.status === 'done' ? 'line-through' : 'none', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                        {task.title}
-                                        {task.category === 'project' ? <Briefcase size={12} color="var(--ubv-brand-gradient-start)" /> : <AlertTriangle size={12} color="var(--ubv-warning)" />}
-                                    </h4>
-                                    <span className="marker">
-                                        {getUserName(task.assignee_id)} {task.due_date && `| Due: ${new Date(task.due_date).toLocaleDateString()}`}
-                                        {task.status === 'blocked' && <span style={{ color: 'var(--ubv-danger)', marginLeft: '8px', fontWeight: 600 }}>Blocked: {task.blocked_reason}</span>}
-                                    </span>
-                                </div>
-                                <div className="task-meta" style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                                    {getStatusBadge(task.status)}
-                                    <span className={`badge ${task.priority === 'high' ? 'danger' : task.priority === 'medium' ? 'warning' : 'success'}`}>{task.priority}</span>
-                                </div>
-                            </div>
-                        ))}
+                            );
+                        })}
                         {filteredTasks.length === 0 && (
                             <div className="marker" style={{ padding: '24px', textAlign: 'center' }}>No tasks found.</div>
                         )}
@@ -458,6 +505,7 @@ export default function Tasks() {
                                         <div className="kanban-cards">
                                             {(tasksByStatus[col.id] || []).map((task, index) => {
                                                 const editable = canUpdateStatus(task);
+                                                const projectName = getProjectName(task.project_id);
                                                 return (
                                                     <Draggable draggableId={task.id} index={index} key={task.id} isDragDisabled={!editable}>
                                                         {(provided) => (
@@ -484,6 +532,11 @@ export default function Tasks() {
                                                                         </span>
                                                                     )}
                                                                 </div>
+                                                                {projectName && (
+                                                                    <div style={{ fontSize: '10px', color: 'var(--ubv-brand-gradient-start)', marginBottom: '4px' }}>
+                                                                        {projectName}
+                                                                    </div>
+                                                                )}
                                                                 {task.status === 'blocked' && task.blocked_reason && (
                                                                     <div style={{ fontSize: '10px', color: 'var(--ubv-danger)', marginBottom: '8px', fontStyle: 'italic' }}>
                                                                         {task.blocked_reason}
@@ -590,6 +643,13 @@ export default function Tasks() {
                                 <label>Task Title</label>
                                 <input type="text" className="form-input" value={editTask.title} onChange={e => setEditTask({...editTask, title: e.target.value})} disabled={!canEditAll(editTask)} />
                             </div>
+
+                            {editTask.project_id && (
+                                <div className="form-group">
+                                    <label>Project</label>
+                                    <input type="text" className="form-input" value={getProjectName(editTask.project_id) || 'Unknown'} disabled />
+                                </div>
+                            )}
 
                             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
                                 <div className="form-group">
