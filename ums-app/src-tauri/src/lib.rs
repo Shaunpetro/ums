@@ -400,7 +400,21 @@ async fn flush_pending_json(app: tauri::AppHandle, state: State<'_, AppState>) {
         for (key, json) in pending {
             let body = ByteStream::from(json.into_bytes());
             match client.put_object().bucket(&bucket).key(&key).body(body).content_type("application/json").send().await {
-                Ok(_) => log(&format!("Synced JSON: {}", key)),
+                Ok(_) => {
+                    log(&format!("Synced JSON: {}", key));
+                    // Update meta so the poller does not re-download this file
+                    if let Ok(head) = client.head_object().bucket(&bucket).key(&key).send().await {
+                        if let Some(lm) = head.last_modified() {
+                            let parts: Vec<&str> = key.split('/').collect();
+                            if parts.len() >= 2 {
+                                let org_id = parts[0];
+                                let file_name = parts[parts.len() - 1];
+                                let meta_path = get_json_meta_path(&app, org_id, file_name);
+                                let _ = std::fs::write(&meta_path, lm.to_string());
+                            }
+                        }
+                    }
+                }
                 Err(e) => log(&format!("Failed to sync JSON {}: {}", key, format_s3_error(e))),
             }
         }
@@ -1186,6 +1200,15 @@ fn get_shared_json_path(app: &tauri::AppHandle, org_id: &str, file_name: &str) -
     path
 }
 
+fn get_json_meta_path(app: &tauri::AppHandle, org_id: &str, file_name: &str) -> PathBuf {
+    let mut path = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+    path.push("shared");
+    path.push(org_id);
+    let _ = std::fs::create_dir_all(&path);
+    path.push(format!("{}.meta", file_name));
+    path
+}
+
 // --- TASKS PIPELINE ---
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1213,34 +1236,36 @@ pub struct TasksData {
 }
 
 #[tauri::command]
-async fn read_tasks(app: tauri::AppHandle, org_id: String) -> Result<String, String> {
+async fn read_tasks(app: tauri::AppHandle, org_id: String, force_refresh: bool) -> Result<String, String> {
     let local_path = get_shared_json_path(&app, &org_id, "tasks.json");
-    
-    // 1. Try local disk first
-    let mut json = if local_path.exists() {
+    let meta_path = get_json_meta_path(&app, &org_id, "tasks.json");
+
+    let mut json = if !force_refresh && local_path.exists() {
         std::fs::read_to_string(&local_path).unwrap_or_default()
     } else {
         String::new()
     };
 
-    // 2. If empty, fetch from S3
     if json.is_empty() {
-        if let Ok((client, bucket)) = get_s3_client().await {
-            let key = format!("{}/shared/tasks/tasks.json", org_id);
-            match client.get_object().bucket(&bucket).key(&key).send().await {
-                Ok(resp) => {
-                    let bytes = resp.body.collect().await.map_err(|e| e.to_string())?.into_bytes();
-                    json = String::from_utf8(bytes.to_vec()).unwrap_or_default();
-                }
-                Err(_) => json = r#"{"schema_version":1,"tasks":[]}"#.to_string(),
+        let (client, bucket) = get_s3_client().await?;
+        let key = format!("{}/shared/tasks/tasks.json", org_id);
+        match client.get_object().bucket(&bucket).key(&key).send().await {
+            Ok(resp) => {
+                let lm = resp.last_modified().map(|t| t.to_string());
+                let bytes = resp.body.collect().await.map_err(|e| e.to_string())?.into_bytes();
+                json = String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())?;
+                std::fs::write(&local_path, &json).map_err(|e| e.to_string())?;
+                if let Some(lm) = lm { let _ = std::fs::write(&meta_path, lm); }
             }
-        } else {
-            json = r#"{"schema_version":1,"tasks":[]}"#.to_string();
+            // File does not exist in the cloud yet: start empty
+            Err(e) if e.as_service_error().map_or(false, |se| se.is_no_such_key()) => {
+                json = r#"{"schema_version":1,"tasks":[]}"#.to_string();
+            }
+            // Any other failure: report it and leave the local cache alone
+            Err(e) => return Err(format_s3_error(e)),
         }
-        let _ = std::fs::write(&local_path, &json);
     }
 
-    // 3. Parse, apply 48-hour archive logic
     let mut data: TasksData = serde_json::from_str(&json).unwrap_or(TasksData { schema_version: 1, tasks: vec![] });
     let now = Utc::now();
     let mut changed = false;
@@ -1260,13 +1285,9 @@ async fn read_tasks(app: tauri::AppHandle, org_id: String) -> Result<String, Str
     }
 
     let final_json = serde_json::to_string(&data).map_err(|e| e.to_string())?;
-    
+
     if changed {
         let _ = std::fs::write(&local_path, &final_json);
-        // Drop into pending queue instead of immediate S3
-        let state = app.state::<AppState>();
-        let mut queue = state.pending_json_writes.lock().unwrap();
-        queue.insert(format!("{}/shared/tasks/tasks.json", org_id), final_json.clone());
     }
 
     Ok(final_json)
@@ -1328,10 +1349,11 @@ pub struct CalendarData {
 }
 
 #[tauri::command]
-async fn read_calendar(app: tauri::AppHandle, org_id: String) -> Result<String, String> {
+async fn read_calendar(app: tauri::AppHandle, org_id: String, force_refresh: bool) -> Result<String, String> {
     let local_path = get_shared_json_path(&app, &org_id, "events.json");
-    
-    if local_path.exists() {
+    let meta_path = get_json_meta_path(&app, &org_id, "events.json");
+
+    if !force_refresh && local_path.exists() {
         if let Ok(local_data) = std::fs::read_to_string(&local_path) {
             return Ok(local_data);
         }
@@ -1339,16 +1361,24 @@ async fn read_calendar(app: tauri::AppHandle, org_id: String) -> Result<String, 
 
     let (client, bucket) = get_s3_client().await?;
     let key = format!("{}/shared/calendar/events.json", org_id);
-    
+
     let json = match client.get_object().bucket(&bucket).key(&key).send().await {
         Ok(resp) => {
+            let lm = resp.last_modified().map(|t| t.to_string());
             let bytes = resp.body.collect().await.map_err(|e| e.to_string())?.into_bytes();
-            String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| r#"{"schema_version":1,"events":[]}"#.to_string())
+            let json = String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())?;
+            std::fs::write(&local_path, &json).map_err(|e| e.to_string())?;
+            if let Some(lm) = lm { let _ = std::fs::write(&meta_path, lm); }
+            json
         }
-        Err(_) => r#"{"schema_version":1,"events":[]}"#.to_string(),
+        // File does not exist in the cloud yet: start empty
+        Err(e) if e.as_service_error().map_or(false, |se| se.is_no_such_key()) => {
+            r#"{"schema_version":1,"events":[]}"#.to_string()
+        }
+        // Any other failure: report it and leave the local cache alone
+        Err(e) => return Err(format_s3_error(e)),
     };
 
-    let _ = std::fs::write(&local_path, &json);
     Ok(json)
 }
 
@@ -1464,6 +1494,83 @@ pub fn run() {
                             let _ = upload_local_file(flush_handle.clone(), path.to_string_lossy().to_string(), k).await;
                         }
                         let _ = flush_handle.emit("sync-status", serde_json::json!({ "status": "success", "message": "Background sync complete." }));
+                    }
+                }
+            });
+
+            // Hourly Multi-User Sync Poller
+            let poll_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+
+                    // Skip this cycle if there are pending local writes
+                    let has_pending = {
+                        let state = poll_handle.state::<AppState>();
+                        let guard = state.pending_json_writes.lock().unwrap();
+                        !guard.is_empty()
+                    };
+                    if has_pending { continue; }
+
+                    let token = match get_credential(KEYRING_JWT) {
+                        Ok(t) if !t.is_empty() => t,
+                        _ => continue,
+                    };
+                    let user = match verify_jwt(&token).and_then(|c| translate_to_user(&c)) {
+                        Ok(u) => u,
+                        Err(_) => continue,
+                    };
+                    let org_id = user.org.replace(" ", "_");
+                    let (client, bucket) = match get_s3_client().await {
+                        Ok(c) => c,
+                        Err(_) => continue,
+                    };
+
+                    for (file_name, s3_path, event) in [
+                        ("tasks.json", "tasks/tasks.json", "tasks"),
+                        ("events.json", "calendar/events.json", "calendar"),
+                    ] {
+                        let key = format!("{}/shared/{}", org_id, s3_path);
+                        let head = match client.head_object().bucket(&bucket).key(&key).send().await {
+                            Ok(h) => h,
+                            Err(_) => continue,
+                        };
+                        let remote_lm = match head.last_modified() {
+                            Some(lm) => lm.to_string(),
+                            None => continue,
+                        };
+                        let meta_path = get_json_meta_path(&poll_handle, &org_id, file_name);
+                        if std::fs::read_to_string(&meta_path).unwrap_or_default().trim() == remote_lm {
+                            continue;
+                        }
+
+                        let resp = match client.get_object().bucket(&bucket).key(&key).send().await {
+                            Ok(r) => r,
+                            Err(_) => continue,
+                        };
+                        let bytes = match resp.body.collect().await {
+                            Ok(b) => b.into_bytes(),
+                            Err(_) => continue,
+                        };
+                        let json = match String::from_utf8(bytes.to_vec()) {
+                            Ok(s) => s,
+                            Err(_) => continue,
+                        };
+                        if serde_json::from_str::<serde_json::Value>(&json).is_err() { continue; }
+
+                        // The user may have saved while we were downloading
+                        let queued = {
+                            let state = poll_handle.state::<AppState>();
+                            let guard = state.pending_json_writes.lock().unwrap();
+                            guard.contains_key(&key)
+                        };
+                        if queued { continue; }
+
+                        let local_path = get_shared_json_path(&poll_handle, &org_id, file_name);
+                        if std::fs::write(&local_path, &json).is_ok() {
+                            let _ = std::fs::write(&meta_path, &remote_lm);
+                            let _ = poll_handle.emit("pipeline-updated", event);
+                        }
                     }
                 }
             });

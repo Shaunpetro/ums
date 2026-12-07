@@ -1,10 +1,12 @@
 // Path: ums-app/src/pages/Tasks.tsx
-// Purpose: Live Task management with Maker-Checker workflow, modal details, and notifications.
+// Purpose: Live Task management with Maker-Checker workflow, metrics, analytics, kanban drag-drop, and hourly sync.
 
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useOutletContext } from 'react-router-dom';
-import { List, LayoutGrid, Plus, AlertTriangle, Briefcase, Archive, X, Save, Trash2 } from 'lucide-react';
+import { listen } from '@tauri-apps/api/event';
+import { DragDropContext, Droppable, Draggable, DropResult } from '@hello-pangea/dnd';
+import { List, LayoutGrid, Plus, AlertTriangle, Briefcase, Archive, X, Save, Trash2, RefreshCw } from 'lucide-react';
 import { useToast } from '../context/ToastContext';
 
 interface Task {
@@ -29,6 +31,16 @@ interface RosterUser {
     role: string;
 }
 
+const AVATAR_COLORS = ['#EB6F65', '#4a3b6b', '#2BB673', '#F5AB82', '#6ee7a0', '#9B59B6', '#4B9CD3', '#D4A017'];
+
+const KANBAN_COLUMNS = [
+    { id: 'todo', title: 'To Do' },
+    { id: 'in_progress', title: 'In Progress' },
+    { id: 'in_review', title: 'In Review' },
+    { id: 'blocked', title: 'Blocked' },
+    { id: 'done', title: 'Done' },
+];
+
 export default function Tasks() {
     const { user } = useOutletContext<any>();
     const { toast } = useToast();
@@ -37,16 +49,15 @@ export default function Tasks() {
     const [tasks, setTasks] = useState<Task[]>([]);
     const [roster, setRoster] = useState<RosterUser[]>([]);
     const [loading, setLoading] = useState(true);
+    const [isRefreshing, setIsRefreshing] = useState(false);
     const [viewMode, setViewMode] = useState<'list' | 'board'>(() => {
         return (localStorage.getItem('ums-tasks-view') as 'list' | 'board') || 'list';
     });
     const [showArchived, setShowArchived] = useState(false);
-    
-    // Create Modal State
+
     const [isCreateOpen, setIsCreateOpen] = useState(false);
     const [newTask, setNewTask] = useState({ title: '', category: 'office', priority: 'medium', assignee_id: '', due_date: '' });
 
-    // Detail Modal State
     const [selectedTask, setSelectedTask] = useState<Task | null>(null);
     const [editTask, setEditTask] = useState<Task | null>(null);
 
@@ -54,15 +65,17 @@ export default function Tasks() {
         localStorage.setItem('ums-tasks-view', viewMode);
     }, [viewMode]);
 
-    const fetchTasks = async () => {
+    const fetchTasks = async (force = false) => {
+        if (force) setIsRefreshing(true);
         try {
-            const raw = await invoke<string>('read_tasks', { orgId });
+            const raw = await invoke<string>('read_tasks', { orgId, forceRefresh: force });
             const parsed = JSON.parse(raw);
             setTasks(parsed.tasks || []);
         } catch (err) {
             toast(`Failed to load tasks: ${err}`, 'error');
         } finally {
             setLoading(false);
+            if (force) setIsRefreshing(false);
         }
     };
 
@@ -76,8 +89,14 @@ export default function Tasks() {
     };
 
     useEffect(() => {
-        fetchTasks();
+        fetchTasks(false);
         fetchRoster();
+
+        const unlisten = listen<string>('pipeline-updated', (event) => {
+            if (event.payload === 'tasks') fetchTasks(false);
+        });
+
+        return () => { unlisten.then(f => f()); };
     }, [orgId]);
 
     const saveTasks = async (updatedTasks: Task[]) => {
@@ -131,7 +150,7 @@ export default function Tasks() {
         await saveTasks(updated);
         setIsCreateOpen(false);
         setNewTask({ title: '', category: 'office', priority: 'medium', assignee_id: '', due_date: '' });
-        
+
         if (task.assignee_id !== user.id) {
             toast(`Task assigned to ${getUserName(task.assignee_id)}`, 'success');
         } else {
@@ -148,8 +167,7 @@ export default function Tasks() {
         }
 
         const updated = tasks.map(t => t.id === editTask.id ? { ...editTask, updated_at: new Date().toISOString() } : t);
-        
-        // Notification Logic
+
         if (editTask.created_by !== editTask.assignee_id) {
             if (selectedTask.status !== editTask.status) {
                 if (editTask.status === 'in_review') toast(`Submitted for review: ${editTask.title}`, 'info');
@@ -170,11 +188,38 @@ export default function Tasks() {
     const handleDelete = async () => {
         if (!selectedTask || !canEditAll(selectedTask)) return;
         if (!window.confirm('Delete this task permanently?')) return;
-        
+
         await saveTasks(tasks.filter(t => t.id !== selectedTask.id));
         setSelectedTask(null);
         setEditTask(null);
         toast('Task deleted', 'success');
+    };
+
+    const handleDragEnd = async (result: DropResult) => {
+        if (!result.destination) return;
+        if (result.destination.droppableId === result.source.droppableId) return;
+
+        const task = tasks.find(t => t.id === result.draggableId);
+        if (!task) return;
+
+        if (!canUpdateStatus(task)) {
+            toast('You do not have permission to move this task.', 'error');
+            return;
+        }
+
+        const newStatus = result.destination.droppableId;
+        const completedAt = newStatus === 'done' ? new Date().toISOString() : null;
+
+        const updated = tasks.map(t => t.id === task.id ? {
+            ...t,
+            status: newStatus,
+            completed_at: completedAt,
+            blocked_reason: newStatus === 'blocked' ? t.blocked_reason : null,
+            updated_at: new Date().toISOString()
+        } : t);
+
+        await saveTasks(updated);
+        toast(`Moved to ${newStatus.replace('_', ' ')}`, 'success');
     };
 
     const getUserName = (id: string) => {
@@ -182,11 +227,90 @@ export default function Tasks() {
         return u ? u.name : 'Unknown';
     };
 
-    // Filters
+    const getInitials = (id: string) => {
+        return getUserName(id).charAt(0).toUpperCase();
+    };
+
+    const getAvatarColor = (id: string) => {
+        let hash = 0;
+        for (let i = 0; i < id.length; i++) hash = id.charCodeAt(i) + ((hash << 5) - hash);
+        return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
+    };
+
+    const isToday = (dateStr: string | null) => {
+        if (!dateStr) return false;
+        const d = new Date(dateStr);
+        const today = new Date();
+        return d.toLocaleDateString() === today.toLocaleDateString();
+    };
+
+    const isOverdue = (dateStr: string | null) => {
+        if (!dateStr) return false;
+        const d = new Date(dateStr);
+        d.setHours(0, 0, 0, 0);
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+        return d < today;
+    };
+
+    const isThisWeek = (dateStr: string | null) => {
+        if (!dateStr) return false;
+        const d = new Date(dateStr);
+        const now = new Date();
+        const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+        return d >= weekAgo && d <= now;
+    };
+
     const visibleTasks = tasks.filter(canSee);
     const filteredTasks = visibleTasks.filter(t => showArchived ? t.archived : (!t.archived && t.status !== 'done'));
-    
-    // Status Badge helper
+
+    // Metrics
+    const activeTasks = visibleTasks.filter(t => !t.archived && t.status !== 'done');
+    const dueToday = activeTasks.filter(t => isToday(t.due_date)).length;
+    const overdue = activeTasks.filter(t => isOverdue(t.due_date)).length;
+    const completedThisWeek = visibleTasks.filter(t => t.status === 'done' && isThisWeek(t.completed_at)).length;
+
+    const last5Days = (() => {
+        const days: Date[] = [];
+        const today = new Date();
+        for (let i = 4; i >= 0; i--) {
+            const d = new Date(today);
+            d.setDate(today.getDate() - i);
+            days.push(d);
+        }
+        return days;
+    })();
+
+    const trendData = last5Days.map(day => {
+        const count = visibleTasks.filter(t => {
+            if (!t.completed_at) return false;
+            const c = new Date(t.completed_at);
+            return c.toLocaleDateString() === day.toLocaleDateString();
+        }).length;
+        return {
+            label: day.toLocaleDateString('en-ZA', { weekday: 'short' }),
+            count
+        };
+    });
+
+    const maxTrend = Math.max(...trendData.map(d => d.count), 1);
+
+    const priorityData = ['high', 'medium', 'low'].map(p => {
+        const count = activeTasks.filter(t => t.priority === p).length;
+        return { priority: p, count };
+    });
+    const maxPriority = Math.max(...priorityData.map(d => d.count), 1);
+
+    const workload = Object.entries(
+        activeTasks.reduce((acc, t) => {
+            acc[t.assignee_id] = (acc[t.assignee_id] || 0) + 1;
+            return acc;
+        }, {} as Record<string, number>)
+    )
+    .map(([id, count]) => ({ id, count, name: getUserName(id) }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 5);
+
     const getStatusBadge = (status: string) => {
         switch(status) {
             case 'todo': return <span className="badge">To Do</span>;
@@ -200,6 +324,13 @@ export default function Tasks() {
 
     if (loading) return <div className="marker" style={{ padding: '48px' }}>Loading Tasks...</div>;
 
+    // Board filters - show all non-archived tasks in their respective status columns
+    const boardTasks = visibleTasks.filter(t => !t.archived);
+    const tasksByStatus = KANBAN_COLUMNS.reduce((acc, col) => {
+        acc[col.id] = boardTasks.filter(t => t.status === col.id);
+        return acc;
+    }, {} as Record<string, Task[]>);
+
     return (
         <div className="tasks-page">
             <div className="page-header flex-between" style={{ marginBottom: '24px' }}>
@@ -207,17 +338,35 @@ export default function Tasks() {
                     <h1 style={{ fontSize: '28px', fontWeight: 600, marginBottom: '4px' }}>Task Management</h1>
                     <p className="marker">Manage project deliverables and office operations.</p>
                 </div>
-                <div style={{ display: 'flex', gap: '12px' }}>
+                <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
+                    <button className="icon-btn" onClick={() => fetchTasks(true)} disabled={isRefreshing} title="Refresh from cloud">
+                        <RefreshCw size={16} className={isRefreshing ? 'spin' : ''} />
+                    </button>
                     <button className={`outline-btn ${showArchived ? 'active' : ''}`} onClick={() => setShowArchived(!showArchived)} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                         <Archive size={16} /> {showArchived ? 'Show Active' : 'Show Archived'}
                     </button>
                     <div className="glass-panel" style={{ display: 'flex', padding: '4px', borderRadius: '8px' }}>
-                        <button className={`icon-btn ${viewMode === 'list' ? 'active' : ''}`} onClick={() => setViewMode('list')} style={{ background: viewMode === 'list' ? 'var(--ubv-bg-elevated)' : 'transparent', padding: '6px 12px' }}><List size={16} /></button>
-                        <button className={`icon-btn ${viewMode === 'board' ? 'active' : ''}`} onClick={() => setViewMode('board')} style={{ background: viewMode === 'board' ? 'var(--ubv-bg-elevated)' : 'transparent', padding: '6px 12px' }}><LayoutGrid size={16} /></button>
+                        <button className={`icon-btn ${viewMode === 'list' ? 'active' : ''}`} onClick={() => setViewMode('list')} style={{ background: viewMode === 'list' ? 'var(--ubv-bg-elevated)' : 'transparent', padding: '6px 12px' }} title="List view"><List size={16} /></button>
+                        <button className={`icon-btn ${viewMode === 'board' ? 'active' : ''}`} onClick={() => setViewMode('board')} style={{ background: viewMode === 'board' ? 'var(--ubv-bg-elevated)' : 'transparent', padding: '6px 12px' }} title="Board view"><LayoutGrid size={16} /></button>
                     </div>
                     <button className="action-btn" onClick={() => setIsCreateOpen(true)} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                         <Plus size={16} /> New Task
                     </button>
+                </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '16px', marginBottom: '24px' }}>
+                <div className="glass-panel" style={{ padding: '20px' }}>
+                    <span className="marker" style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '1px' }}>Tasks Due Today</span>
+                    <h2 style={{ fontSize: '28px', fontWeight: 600, marginTop: '8px' }}>{dueToday}</h2>
+                </div>
+                <div className="glass-panel" style={{ padding: '20px' }}>
+                    <span className="marker" style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '1px' }}>Overdue</span>
+                    <h2 style={{ fontSize: '28px', fontWeight: 600, marginTop: '8px', color: overdue > 0 ? 'var(--ubv-danger)' : 'var(--ubv-text-main)' }}>{overdue}</h2>
+                </div>
+                <div className="glass-panel" style={{ padding: '20px' }}>
+                    <span className="marker" style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '1px' }}>Completed (This Week)</span>
+                    <h2 style={{ fontSize: '28px', fontWeight: 600, marginTop: '8px', color: 'var(--ubv-success)' }}>{completedThisWeek}</h2>
                 </div>
             </div>
 
@@ -260,13 +409,16 @@ export default function Tasks() {
                     <div className="task-list">
                         {filteredTasks.map(task => (
                             <div key={task.id} className="task-item" style={{ cursor: 'pointer', opacity: task.status === 'done' ? 0.5 : 1 }} onClick={() => { setSelectedTask(task); setEditTask(task); }}>
+                                <div className="mini-avatar" style={{ background: getAvatarColor(task.assignee_id), width: '32px', height: '32px', fontSize: '13px' }}>
+                                    {getInitials(task.assignee_id)}
+                                </div>
                                 <div className="task-content">
                                     <h4 style={{ textDecoration: task.status === 'done' ? 'line-through' : 'none', display: 'flex', alignItems: 'center', gap: '8px' }}>
                                         {task.title}
                                         {task.category === 'project' ? <Briefcase size={12} color="var(--ubv-brand-gradient-start)" /> : <AlertTriangle size={12} color="var(--ubv-warning)" />}
                                     </h4>
                                     <span className="marker">
-                                        Assigned to: {getUserName(task.assignee_id)} {task.due_date && `| Due: ${new Date(task.due_date).toLocaleDateString()}`}
+                                        {getUserName(task.assignee_id)} {task.due_date && `| Due: ${new Date(task.due_date).toLocaleDateString()}`}
                                         {task.status === 'blocked' && <span style={{ color: 'var(--ubv-danger)', marginLeft: '8px', fontWeight: 600 }}>Blocked: {task.blocked_reason}</span>}
                                     </span>
                                 </div>
@@ -283,6 +435,148 @@ export default function Tasks() {
                 </div>
             )}
 
+            {viewMode === 'board' && (
+                <DragDropContext onDragEnd={handleDragEnd}>
+                    <div className="kanban-board">
+                        {KANBAN_COLUMNS.map(col => (
+                            <Droppable droppableId={col.id} key={col.id}>
+                                {(provided, snapshot) => (
+                                    <div
+                                        className="kanban-column"
+                                        ref={provided.innerRef}
+                                        {...provided.droppableProps}
+                                        style={{
+                                            background: snapshot.isDraggingOver ? 'rgba(235, 111, 101, 0.08)' : undefined,
+                                            borderColor: snapshot.isDraggingOver ? 'var(--ubv-brand-gradient-start)' : undefined,
+                                            transition: 'background 0.2s ease, border-color 0.2s ease'
+                                        }}
+                                    >
+                                        <div className="kanban-header">
+                                            {col.title}
+                                            <span className="badge">{tasksByStatus[col.id]?.length || 0}</span>
+                                        </div>
+                                        <div className="kanban-cards">
+                                            {(tasksByStatus[col.id] || []).map((task, index) => {
+                                                const editable = canUpdateStatus(task);
+                                                return (
+                                                    <Draggable draggableId={task.id} index={index} key={task.id} isDragDisabled={!editable}>
+                                                        {(provided) => (
+                                                            <div
+                                                                className="kanban-card"
+                                                                ref={provided.innerRef}
+                                                                {...provided.draggableProps}
+                                                                {...provided.dragHandleProps}
+                                                                onClick={() => { setSelectedTask(task); setEditTask(task); }}
+                                                                style={{
+                                                                    ...provided.draggableProps.style,
+                                                                    borderLeft: task.category === 'project' ? '3px solid var(--ubv-brand-gradient-start)' : '3px solid var(--ubv-warning)',
+                                                                    cursor: editable ? 'grab' : 'not-allowed',
+                                                                    opacity: editable ? 1 : 0.7,
+                                                                    borderTop: isOverdue(task.due_date) ? '1px solid var(--ubv-danger)' : undefined,
+                                                                }}
+                                                            >
+                                                                <h4>{task.title}</h4>
+                                                                <div className="marker" style={{ fontSize: '11px', marginBottom: '4px' }}>
+                                                                    {getUserName(task.assignee_id)}
+                                                                    {task.due_date && (
+                                                                        <span style={{ marginLeft: '8px', color: isOverdue(task.due_date) ? 'var(--ubv-danger)' : isToday(task.due_date) ? 'var(--ubv-warning)' : undefined }}>
+                                                                            Due: {new Date(task.due_date).toLocaleDateString('en-ZA', { day: 'numeric', month: 'short' })}
+                                                                        </span>
+                                                                    )}
+                                                                </div>
+                                                                {task.status === 'blocked' && task.blocked_reason && (
+                                                                    <div style={{ fontSize: '10px', color: 'var(--ubv-danger)', marginBottom: '8px', fontStyle: 'italic' }}>
+                                                                        {task.blocked_reason}
+                                                                    </div>
+                                                                )}
+                                                                <div className="kanban-footer">
+                                                                    <span className={`badge ${task.priority === 'high' ? 'danger' : task.priority === 'medium' ? 'warning' : 'success'}`}>{task.priority}</span>
+                                                                    <div className="mini-avatar" style={{ background: getAvatarColor(task.assignee_id), width: '24px', height: '24px', fontSize: '11px' }}>
+                                                                        {getInitials(task.assignee_id)}
+                                                                    </div>
+                                                                </div>
+                                                            </div>
+                                                        )}
+                                                    </Draggable>
+                                                );
+                                            })}
+                                            {provided.placeholder}
+                                            {(tasksByStatus[col.id] || []).length === 0 && !snapshot.isDraggingOver && (
+                                                <div className="marker" style={{ fontSize: '11px', textAlign: 'center', padding: '16px', opacity: 0.5 }}>
+                                                    No tasks
+                                                </div>
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
+                            </Droppable>
+                        ))}
+                    </div>
+                </DragDropContext>
+            )}
+
+            {!showArchived && (
+                <div className="analytics-section" style={{ marginTop: '32px' }}>
+                    <div className="glass-panel analytics-card">
+                        <h3>Task Completion Trend</h3>
+                        <div className="bar-chart">
+                            {trendData.map((day, i) => {
+                                const height = day.count === 0 ? 5 : (day.count / maxTrend) * 100;
+                                const isTodayBar = i === trendData.length - 1;
+                                return (
+                                    <div className="bar-group" key={i}>
+                                        <div className="bar" style={{ height: `${height}%`, background: isTodayBar ? 'var(--ubv-brand-gradient)' : 'rgba(128, 128, 128, 0.3)' }}></div>
+                                        <span className="bar-label">{day.label}</span>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    </div>
+
+                    <div className="glass-panel analytics-card">
+                        <h3>Tasks by Priority</h3>
+                        <div>
+                            {priorityData.map((p, i) => {
+                                const width = p.count === 0 ? 0 : (p.count / maxPriority) * 100;
+                                const color = p.priority === 'high' ? 'var(--ubv-danger)' : p.priority === 'medium' ? 'var(--ubv-warning)' : 'var(--ubv-success)';
+                                return (
+                                    <div key={i}>
+                                        <div className="priority-row">
+                                            <span className="marker" style={{ fontWeight: 500, textTransform: 'capitalize' }}>{p.priority} Priority</span>
+                                            <span className="marker">{p.count} tasks</span>
+                                        </div>
+                                        <div className="priority-bar-bg">
+                                            <div className="priority-bar-fill" style={{ width: `${width}%`, background: color }}></div>
+                                        </div>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    </div>
+
+                    <div className="glass-panel analytics-card">
+                        <h3>Team Workload</h3>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', marginTop: '8px' }}>
+                            {workload.length === 0 ? (
+                                <div className="marker">No active tasks assigned.</div>
+                            ) : (
+                                workload.map(u => (
+                                    <div className="flex-between" key={u.id}>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                                            <div className="mini-avatar" style={{ background: getAvatarColor(u.id), width: '32px', height: '32px', fontSize: '14px' }}>
+                                                {u.name.charAt(0).toUpperCase()}
+                                            </div>
+                                            <span style={{ fontSize: '14px', fontWeight: 500 }}>{u.name}</span>
+                                        </div>
+                                        <span className={`badge ${u.count > 3 ? 'danger' : u.count > 1 ? 'warning' : 'success'}`}>{u.count} {u.count === 1 ? 'Task' : 'Tasks'}</span>
+                                    </div>
+                                ))
+                            )}
+                        </div>
+                    </div>
+                </div>
+            )}
+
             {selectedTask && editTask && (
                 <div className="modal-overlay open" onClick={() => { setSelectedTask(null); setEditTask(null); }} style={{ zIndex: 99999 }}>
                     <div className="modal-content glass-panel" onClick={e => e.stopPropagation()} style={{ maxWidth: '600px', width: '90vw' }}>
@@ -290,13 +584,13 @@ export default function Tasks() {
                             <h2 className="modal-title">Task Details</h2>
                             <button className="modal-close" onClick={() => { setSelectedTask(null); setEditTask(null); }}><X size={20} /></button>
                         </div>
-                        
+
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', marginTop: '16px' }}>
                             <div className="form-group">
                                 <label>Task Title</label>
                                 <input type="text" className="form-input" value={editTask.title} onChange={e => setEditTask({...editTask, title: e.target.value})} disabled={!canEditAll(editTask)} />
                             </div>
-                            
+
                             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
                                 <div className="form-group">
                                     <label>Status</label>

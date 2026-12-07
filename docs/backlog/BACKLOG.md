@@ -128,3 +128,15 @@ None yet.
 - **Description:** Because of the local-first caching, a user viewing the Task Manager will not see tasks created by another user on a different PC until they refresh the page. Implement a lightweight background poll (e.g., every 5 minutes) or a Tauri event listener to refresh the task list when the S3 JSON file changes.
 - **Blocking:** no
 - **Owner:** Petro@ATG
+
+### DOC-020: Cached Empty Templates for Missing Pipelines
+
+- **Description:** When S3 returns NoSuchKey for tasks.json or events.json, `read_tasks` and `read_calendar` do not persist the empty template to local disk. Each subsequent read makes another S3 GET until the user creates their first item. Fix: write the empty JSON to `local_path` inside the NoSuchKey branch.
+- **Blocking:** no
+- **Owner:** Petro@ATG
+
+### DOC-021: Consistent Auto-Archive Sync
+
+- **Description:** The 48-hour auto-archive in `read_tasks` only updates the local cache. If no user creates or edits a task after the archive fires, S3 keeps the un-archived version indefinitely. Different users may briefly see different archive states. Fix: after archiving locally, also queue the change to `pending_json_writes` so it flushes to S3 within 60 seconds.
+- **Blocking:** no
+- **Owner:** Petro@ATG
