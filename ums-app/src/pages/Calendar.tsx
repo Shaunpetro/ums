@@ -6,10 +6,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { useOutletContext } from 'react-router-dom';
 import { listen } from '@tauri-apps/api/event';
 import FullCalendar from '@fullcalendar/react';
-import dayGridPlugin from '@fullcalendar/react/daygrid';
-import timeGridPlugin from '@fullcalendar/react/timegrid';
-import listPlugin from '@fullcalendar/react/list';
-import interactionPlugin from '@fullcalendar/react/interaction';
+import dayGridPlugin from '@fullcalendar/daygrid';
+import timeGridPlugin from '@fullcalendar/timegrid';
+import listPlugin from '@fullcalendar/list';
+import interactionPlugin from '@fullcalendar/interaction';
 import { X, Download, RefreshCw } from 'lucide-react';
 import { createEvent } from 'ics';
 import { useToast } from '../context/ToastContext';
@@ -255,8 +255,6 @@ export default function Calendar() {
         }));
     };
 
-    
-
     if (loading) return <div className="marker" style={{ padding: '48px' }}>Loading Calendar...</div>;
 
     const isViewingReadOnly = selectedEvent ? !canEdit(selectedEvent) : false;
@@ -274,11 +272,6 @@ export default function Calendar() {
             </div>
 
             <div className="glass-panel" style={{ padding: '24px', flex: 1 }}>
-                {/* FullCalendar v7 has a known type bug: subpath plugin imports return PluginInput,
-                    but the plugins prop expects PluginDef[]. Runtime works correctly.
-                    Using @ts-expect-error to suppress the false positive. */}
-                {/* eslint-disable-next-line @typescript-eslint/ban-ts-comment */}
-                {/* @ts-expect-error - FullCalendar v7 type mismatch */}
                 <FullCalendar
                     ref={calendarRef}
                     plugins={[dayGridPlugin, timeGridPlugin, listPlugin, interactionPlugin]}

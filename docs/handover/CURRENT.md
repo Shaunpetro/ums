@@ -1,12 +1,12 @@
 Path: docs/handover/CURRENT.md
 
-**Last handover:** `06-calendar-tasks.md`
+**Last handover:** `07-task-calendar-polish.md`
 **Current branch:** `stage/02-installer-updates`
-**Current stage:** 06 - Calendar & Tasks (Closed)
-**Current work item:** Shipped as v0.2.8. Maker-Checker task workflow, local-first JSON syncing, and FullCalendar v6 integration are complete.
-**Files edited this stage:** `lib.rs`, `Tasks.tsx`, `Calendar.tsx`, `main.tsx`, `globals.css`, `CURRENT.md`, `BACKLOG.md`.
+**Current stage:** 07 - Tasks & Calendar Polish (Closed)
+**Current work item:** Shipped as v0.2.9. Kanban drag-drop, calendar drag-to-create, hourly sync meta-fix, and full Maker-Checker workflow live.
+**Files edited this stage:** `Tasks.tsx`, `Calendar.tsx`, `main.tsx`, `lib.rs`, `globals.css`, `CURRENT.md`.
 **Blockers:** None.
-**Next action:** Start Stage 07 (Projects Pipeline Live Migration). See `BACKLOG.md` for outstanding debt.
+**Next action:** Stage 08 (Projects Pipeline). See `docs/architecture/PROJECTS-DESIGN.md`.
 
 ## Rules for this file
 - Updated continuously, not at stage boundaries.
