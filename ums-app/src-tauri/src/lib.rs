@@ -1,5 +1,6 @@
 // Path: ums-app/src-tauri/src/lib.rs
-// Purpose: Tauri backend with 1-hour batch sync queue, tray menu, keyring credentials, caching, file logging, DevTools command, Autentico-backed authentication, and live JSON pipelines (Tasks, Calendar, Projects).
+// Purpose: Tauri backend with budget-guarded batch sync, dirty-flag persistence,
+// single-instance enforcement, merge-on-write conflict resolution, and live pipelines.
 
 mod rbac;
 
@@ -15,7 +16,7 @@ use keyring::Entry;
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -33,6 +34,12 @@ const KEYRING_SECRET: &str = "filelu_secret_key";
 const KEYRING_ENDPOINT: &str = "filelu_endpoint";
 const KEYRING_BUCKET: &str = "filelu_bucket";
 const KEYRING_JWT: &str = "autentico_jwt";
+
+// --- BUDGET CONSTANTS (DEC-061) ---
+const BUDGET_ACTIVE_MAX: u32 = 450;
+const BUDGET_TENDERS_MAX: u32 = 200;
+const BUDGET_INVOICING_MAX: u32 = 200;
+const BUDGET_RESERVE_MAX: u32 = 150;
 
 fn keyring_entry(name: &str) -> Result<Entry, String> {
     Entry::new(KEYRING_SERVICE, name).map_err(|e| format!("Keyring init failed: {}", e))
@@ -103,11 +110,76 @@ pub enum SyncMode {
     Disabled,
 }
 
+// --- BUDGET TRACKER (DEC-061) ---
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BudgetLevel {
+    Normal,
+    Slowed,
+    Paused,
+    LocalOnly,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ApiBucket {
+    Active,
+    Tenders,
+    Invoicing,
+    Reserve,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct BudgetTracker {
+    pub date: String,
+    pub active: u32,
+    pub tenders: u32,
+    pub invoicing: u32,
+    pub reserve: u32,
+}
+
+impl BudgetTracker {
+    fn new_for_today() -> Self {
+        Self {
+            date: Local::now().format("%Y-%m-%d").to_string(),
+            active: 0,
+            tenders: 0,
+            invoicing: 0,
+            reserve: 0,
+        }
+    }
+
+    fn level_for(current: u32, max: u32) -> BudgetLevel {
+        let pct = (current as f64 / max as f64) * 100.0;
+        if pct >= 100.0 { BudgetLevel::Blocked }
+        else if pct >= 95.0 { BudgetLevel::LocalOnly }
+        else if pct >= 85.0 { BudgetLevel::Paused }
+        else if pct >= 70.0 { BudgetLevel::Slowed }
+        else { BudgetLevel::Normal }
+    }
+
+    fn active_level(&self) -> BudgetLevel { Self::level_for(self.active, BUDGET_ACTIVE_MAX) }
+    fn tenders_level(&self) -> BudgetLevel { Self::level_for(self.tenders, BUDGET_TENDERS_MAX) }
+    fn invoicing_level(&self) -> BudgetLevel { Self::level_for(self.invoicing, BUDGET_INVOICING_MAX) }
+    fn reserve_level(&self) -> BudgetLevel { Self::level_for(self.reserve, BUDGET_RESERVE_MAX) }
+
+    fn level_of(&self, bucket: ApiBucket) -> BudgetLevel {
+        match bucket {
+            ApiBucket::Active => self.active_level(),
+            ApiBucket::Tenders => self.tenders_level(),
+            ApiBucket::Invoicing => self.invoicing_level(),
+            ApiBucket::Reserve => self.reserve_level(),
+        }
+    }
+}
+
 pub struct AppState {
     pub watchers: Mutex<HashMap<String, notify::RecommendedWatcher>>,
     pub pending_uploads: Mutex<HashMap<String, (PathBuf, Instant)>>,
     pub pending_json_writes: Mutex<HashMap<String, String>>,
     pub sync_mode: Mutex<SyncMode>,
+    pub budget: Mutex<BudgetTracker>,
+    pub last_poll_at: Mutex<Option<Instant>>,
 }
 
 fn log(msg: &str) {
@@ -130,6 +202,136 @@ fn check_download_allowed(state: &State<'_, AppState>) -> Result<(), String> {
         SyncMode::Disabled => Err("Device revoked. All sync disabled.".to_string()),
     }
 }
+
+// --- BUDGET PERSISTENCE (DEC-061) ---
+
+fn get_budget_path(app: &tauri::AppHandle) -> PathBuf {
+    let mut path = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+    path.push("api_budget.json");
+    path
+}
+
+fn load_budget(app: &tauri::AppHandle) -> BudgetTracker {
+    let path = get_budget_path(app);
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    if let Ok(content) = std::fs::read_to_string(&path) {
+        if let Ok(tracker) = serde_json::from_str::<BudgetTracker>(&content) {
+            if tracker.date == today {
+                return tracker;
+            }
+            log(&format!("Budget date rolled from {} to {}", tracker.date, today));
+        }
+    }
+    BudgetTracker::new_for_today()
+}
+
+fn save_budget(app: &tauri::AppHandle, tracker: &BudgetTracker) {
+    let path = get_budget_path(app);
+    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+    if let Ok(json) = serde_json::to_string(tracker) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn reset_budget_if_new_day(app: &tauri::AppHandle, tracker: &mut BudgetTracker) {
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    if tracker.date != today {
+        log(&format!("Budget reset (was {}, now {})", tracker.date, today));
+        *tracker = BudgetTracker::new_for_today();
+        save_budget(app, tracker);
+    }
+}
+
+fn bucket_for_key(key: &str) -> ApiBucket {
+    if key.contains("/tenders/") { ApiBucket::Tenders }
+    else if key.contains("/invoices/") { ApiBucket::Invoicing }
+    else { ApiBucket::Active }
+}
+
+fn reserve_write_budget(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    bucket: ApiBucket,
+    count: u32,
+) -> Result<ApiBucket, String> {
+    let mut tracker = state.budget.lock().unwrap();
+    reset_budget_if_new_day(app, &mut tracker);
+
+    let (current, max) = match bucket {
+        ApiBucket::Active => (tracker.active, BUDGET_ACTIVE_MAX),
+        ApiBucket::Tenders => (tracker.tenders, BUDGET_TENDERS_MAX),
+        ApiBucket::Invoicing => (tracker.invoicing, BUDGET_INVOICING_MAX),
+        ApiBucket::Reserve => (tracker.reserve, BUDGET_RESERVE_MAX),
+    };
+
+    if current + count <= max {
+        match bucket {
+            ApiBucket::Active => tracker.active += count,
+            ApiBucket::Tenders => tracker.tenders += count,
+            ApiBucket::Invoicing => tracker.invoicing += count,
+            ApiBucket::Reserve => tracker.reserve += count,
+        }
+        save_budget(app, &tracker);
+        return Ok(bucket);
+    }
+
+    if bucket != ApiBucket::Reserve && tracker.reserve + count <= BUDGET_RESERVE_MAX {
+        tracker.reserve += count;
+        save_budget(app, &tracker);
+        return Ok(ApiBucket::Reserve);
+    }
+
+    Err(format!("Budget exhausted for {:?} (Reserve also full)", bucket))
+}
+
+fn reserve_poll_budget(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    bucket: ApiBucket,
+) -> Result<(), String> {
+    let mut tracker = state.budget.lock().unwrap();
+    reset_budget_if_new_day(app, &mut tracker);
+
+    let level = tracker.level_of(bucket);
+    if matches!(level, BudgetLevel::Paused | BudgetLevel::LocalOnly | BudgetLevel::Blocked) {
+        return Err(format!("Poll blocked at {:?}", level));
+    }
+
+    match bucket {
+        ApiBucket::Active => tracker.active += 1,
+        ApiBucket::Tenders => tracker.tenders += 1,
+        ApiBucket::Invoicing => tracker.invoicing += 1,
+        ApiBucket::Reserve => tracker.reserve += 1,
+    }
+    save_budget(app, &tracker);
+    Ok(())
+}
+
+fn check_read_allowed(state: &AppState, bucket: ApiBucket) -> Result<(), String> {
+    let tracker = state.budget.lock().unwrap();
+    let level = tracker.level_of(bucket);
+    if matches!(level, BudgetLevel::LocalOnly | BudgetLevel::Blocked) {
+        return Err("API budget exhausted. Showing cached data. Retry at midnight.".to_string());
+    }
+    Ok(())
+}
+
+fn reserve_poll_budget_via_state(state: &State<'_, AppState>, bucket: ApiBucket) -> Result<(), String> {
+    let mut tracker = state.budget.lock().unwrap();
+    let level = tracker.level_of(bucket);
+    if matches!(level, BudgetLevel::Paused | BudgetLevel::LocalOnly | BudgetLevel::Blocked) {
+        return Err(format!("Action blocked at {:?}", level));
+    }
+    match bucket {
+        ApiBucket::Active => tracker.active += 1,
+        ApiBucket::Tenders => tracker.tenders += 1,
+        ApiBucket::Invoicing => tracker.invoicing += 1,
+        ApiBucket::Reserve => tracker.reserve += 1,
+    }
+    Ok(())
+}
+
+// --- S3 CLIENT ---
 
 async fn get_s3_client() -> Result<(Client, String), String> {
     let _ = dotenvy::from_filename("../.env");
@@ -154,8 +356,7 @@ async fn get_s3_client() -> Result<(Client, String), String> {
     Ok((Client::from_conf(config), bucket))
 }
 
-// --- DEVTOOLS COMMAND ---
-
+// --- DEVTOOLS ---
 #[tauri::command]
 fn open_devtools(window: tauri::WebviewWindow) -> Result<(), String> {
     window.open_devtools();
@@ -163,18 +364,15 @@ fn open_devtools(window: tauri::WebviewWindow) -> Result<(), String> {
 }
 
 // --- FILELU CREDENTIALS ---
-
 #[tauri::command]
 async fn set_filelu_credentials(access_key: String, secret_key: String, endpoint: String, bucket: String) -> Result<(), String> {
     let current_access = get_credential(KEYRING_ACCESS).unwrap_or_default();
     let current_secret = get_credential(KEYRING_SECRET).unwrap_or_default();
     let new_access = if access_key.trim().is_empty() { current_access } else { access_key.trim().to_string() };
     let new_secret = if secret_key.trim().is_empty() { current_secret } else { secret_key.trim().to_string() };
-
     if new_access.is_empty() || new_secret.is_empty() {
         return Err("Access key and secret key are required for initial setup.".to_string());
     }
-
     set_credential(KEYRING_ACCESS, &new_access)?;
     set_credential(KEYRING_SECRET, &new_secret)?;
     if !endpoint.trim().is_empty() { set_credential(KEYRING_ENDPOINT, endpoint.trim())?; }
@@ -205,7 +403,6 @@ async fn clear_filelu_credentials() -> Result<(), String> {
 }
 
 // --- CONFIG ---
-
 fn get_config_path(app: &tauri::AppHandle) -> PathBuf {
     let mut path = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
     path.push("sync_configs.json");
@@ -241,10 +438,8 @@ async fn save_sync_config(app: tauri::AppHandle, state: State<'_, AppState>, loc
     configs.retain(|c| c.sync_target_prefix != safe_target);
     configs.push(SyncConfig { local_path: local_path.clone(), sync_target_prefix: safe_target.clone(), enabled: true });
     write_all_sync_configs(&app, &configs)?;
-
     stop_watcher_for_prefix(&state, &safe_target);
     start_watcher(app.clone(), state, local_path.clone(), safe_target.clone())?;
-
     let app_clone = app.clone();
     let target_clone = safe_target.clone();
     tauri::async_runtime::spawn(async move {
@@ -254,7 +449,6 @@ async fn save_sync_config(app: tauri::AppHandle, state: State<'_, AppState>, loc
 }
 
 // --- WATCHER LIFECYCLE ---
-
 #[tauri::command]
 async fn start_sync_for_user(app: tauri::AppHandle, state: State<'_, AppState>, user_path: String) -> Result<bool, String> {
     let safe_target = sanitize_prefix(&user_path);
@@ -262,14 +456,11 @@ async fn start_sync_for_user(app: tauri::AppHandle, state: State<'_, AppState>, 
     let config = match configs.into_iter().find(|c| c.sync_target_prefix == safe_target && c.enabled) {
         Some(c) => c, None => return Ok(false),
     };
-
     if !Path::new(&config.local_path).exists() {
         log(&format!("Local sync folder missing: {}", config.local_path));
         return Ok(false);
     }
-
     { let guard = state.watchers.lock().unwrap(); if guard.contains_key(&safe_target) { return Ok(true); } }
-
     start_watcher(app.clone(), state, config.local_path.clone(), safe_target.clone())?;
     let app_clone = app.clone();
     let local_path = config.local_path.clone();
@@ -287,17 +478,14 @@ async fn stop_sync_for_user(state: State<'_, AppState>, user_path: String) -> Re
 }
 
 // --- OPENER ---
-
 #[tauri::command]
 fn open_local_folder(path: String) -> Result<(), String> {
     tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| format!("Failed to open folder: {}", e))
 }
 
 // --- WATCHER ---
-
 fn start_watcher(app: tauri::AppHandle, state: State<'_, AppState>, path_str: String, target_prefix: String) -> Result<(), String> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<notify::Event>();
-
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(event) = res {
             if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) {
@@ -305,7 +493,6 @@ fn start_watcher(app: tauri::AppHandle, state: State<'_, AppState>, path_str: St
             }
         }
     }).map_err(|e| e.to_string())?;
-
     watcher.watch(Path::new(&path_str), RecursiveMode::Recursive).map_err(|e| format!("Failed to watch folder: {}", e))?;
     { let mut guard = state.watchers.lock().unwrap(); guard.insert(target_prefix.clone(), watcher); }
 
@@ -319,15 +506,17 @@ fn start_watcher(app: tauri::AppHandle, state: State<'_, AppState>, path_str: St
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     if name.starts_with("~$") || name.ends_with(".tmp") || name == ".DS_Store" { continue; }
                 }
-
                 if let Ok(rel_path) = path.strip_prefix(&base_path) {
                     let rel_str = rel_path.to_string_lossy().replace("\\", "/");
                     let full_s3_key = format!("{}{}", target_prefix_clone, rel_str);
 
                     if path.is_dir() {
                         let key = format!("{}/", full_s3_key);
-                        if let Ok((client, bucket)) = get_s3_client().await {
-                            let _ = client.put_object().bucket(bucket).key(&key).body(ByteStream::from_static(b"")).send().await;
+                        let state_ref = app_handle.state::<AppState>();
+                        if reserve_poll_budget(&app_handle, &state_ref, ApiBucket::Active).is_ok() {
+                            if let Ok((client, bucket)) = get_s3_client().await {
+                                let _ = client.put_object().bucket(bucket).key(&key).body(ByteStream::from_static(b"")).send().await;
+                            }
                         }
                     } else if path.is_file() {
                         let state = app_handle.state::<AppState>();
@@ -353,7 +542,6 @@ async fn upload_local_file(app: tauri::AppHandle, local_file_path: String, s3_ke
         client.put_object().bucket(bucket).key(&s3_key).body(body).content_type("application/octet-stream").send().await.map_err(format_s3_error)?;
         Ok::<(), String>(())
     }.await;
-
     match result {
         Ok(_) => { log(&format!("Upload complete: {}", s3_key)); let _ = app.emit("upload-success", s3_key); Ok(()) }
         Err(e) => { log(&format!("Upload error: {}", e)); let _ = app.emit("upload-error", e.clone()); Err(e) }
@@ -363,7 +551,6 @@ async fn upload_local_file(app: tauri::AppHandle, local_file_path: String, s3_ke
 async fn perform_initial_sync(app: tauri::AppHandle, local_path: String, target_prefix: String) -> Result<(), String> {
     log(&format!("Starting initial directory sync for {}", target_prefix));
     let base_path = PathBuf::from(&local_path);
-
     for entry in WalkDir::new(&base_path).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
@@ -372,12 +559,7 @@ async fn perform_initial_sync(app: tauri::AppHandle, local_path: String, target_
         if let Ok(rel_path) = path.strip_prefix(&base_path) {
             let rel_str = rel_path.to_string_lossy().replace("\\", "/");
             let full_s3_key = format!("{}{}", target_prefix, rel_str);
-            if path.is_dir() {
-                let key = format!("{}/", full_s3_key);
-                if let Ok((client, bucket)) = get_s3_client().await {
-                    let _ = client.put_object().bucket(bucket).key(&key).body(ByteStream::from_static(b"")).send().await;
-                }
-            } else if path.is_file() {
+            if path.is_file() {
                 let _ = upload_local_file(app.clone(), path.to_string_lossy().to_string(), full_s3_key).await;
             }
         }
@@ -386,36 +568,210 @@ async fn perform_initial_sync(app: tauri::AppHandle, local_path: String, target_
     Ok(())
 }
 
-// --- BATCH SYNC LOGIC ---
+// --- DIRTY FLAGS (DEC-061a) ---
+
+fn get_dirty_path(app: &tauri::AppHandle, org_id: &str, file_name: &str) -> PathBuf {
+    let mut path = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+    path.push("shared");
+    path.push(org_id);
+    let _ = std::fs::create_dir_all(&path);
+    path.push(format!("{}.dirty", file_name));
+    path
+}
+
+fn mark_dirty(app: &tauri::AppHandle, org_id: &str, file_name: &str) {
+    let path = get_dirty_path(app, org_id, file_name);
+    let _ = std::fs::write(&path, Utc::now().to_rfc3339());
+}
+
+fn clear_dirty(app: &tauri::AppHandle, org_id: &str, file_name: &str) {
+    let _ = std::fs::remove_file(get_dirty_path(app, org_id, file_name));
+}
+
+fn is_dirty(app: &tauri::AppHandle, org_id: &str, file_name: &str) -> bool {
+    get_dirty_path(app, org_id, file_name).exists()
+}
+
+fn requeue_dirty_pipelines(app: &tauri::AppHandle, state: &AppState, org_id: &str) {
+    let pipelines = [
+        ("tasks.json", "tasks/tasks.json"),
+        ("events.json", "calendar/events.json"),
+        ("projects.json", "projects/projects.json"),
+    ];
+    let mut queued = 0u32;
+    for (file_name, s3_path) in pipelines {
+        if !is_dirty(app, org_id, file_name) { continue; }
+        let local_path = get_shared_json_path(app, org_id, file_name);
+        if let Ok(json) = std::fs::read_to_string(&local_path) {
+            if json.is_empty() { continue; }
+            let key = format!("{}/shared/{}", org_id, s3_path);
+            state.pending_json_writes.lock().unwrap().insert(key, json);
+            queued += 1;
+            log(&format!("Re-queued dirty pipeline: {}", file_name));
+        }
+    }
+    if queued > 0 {
+        log(&format!("Re-queued {} dirty pipeline(s) from previous session", queued));
+    }
+}
+
+// --- MERGE-ON-WRITE (DEC-065) ---
+
+fn merge_records(
+    local_json: &str,
+    remote_json: &str,
+    array_field: &str,
+    id_field: &str,
+    ts_field: &str,
+) -> String {
+    let mut local: serde_json::Value = match serde_json::from_str(local_json) {
+        Ok(v) => v,
+        Err(_) => return local_json.to_string(),
+    };
+    let remote: serde_json::Value = match serde_json::from_str(remote_json) {
+        Ok(v) => v,
+        Err(_) => return local_json.to_string(),
+    };
+
+    let local_arr = match local.get(array_field).and_then(|v| v.as_array()) {
+        Some(a) => a.clone(),
+        None => return local_json.to_string(),
+    };
+    let remote_arr = match remote.get(array_field).and_then(|v| v.as_array()) {
+        Some(a) => a.clone(),
+        None => return local_json.to_string(),
+    };
+
+    let mut local_by_id: HashMap<String, serde_json::Value> = HashMap::new();
+    for item in &local_arr {
+        if let Some(id) = item.get(id_field).and_then(|v| v.as_str()) {
+            local_by_id.insert(id.to_string(), item.clone());
+        }
+    }
+
+    let mut result: Vec<serde_json::Value> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for remote_item in &remote_arr {
+        let remote_id = match remote_item.get(id_field).and_then(|v| v.as_str()) {
+            Some(id) => id.to_string(),
+            None => { result.push(remote_item.clone()); continue; }
+        };
+        seen_ids.insert(remote_id.clone());
+
+        match local_by_id.get(&remote_id) {
+            Some(local_item) => {
+                let local_ts = local_item.get(ts_field).and_then(|v| v.as_str()).unwrap_or("");
+                let remote_ts = remote_item.get(ts_field).and_then(|v| v.as_str()).unwrap_or("");
+                let chosen = if local_ts > remote_ts {
+                    local_item.clone()
+                } else if remote_ts > local_ts {
+                    remote_item.clone()
+                } else {
+                    local_item.clone()
+                };
+                result.push(chosen);
+            }
+            None => {
+                result.push(remote_item.clone());
+            }
+        }
+    }
+
+    for local_item in &local_arr {
+        if let Some(id) = local_item.get(id_field).and_then(|v| v.as_str()) {
+            if !seen_ids.contains(id) {
+                result.push(local_item.clone());
+            }
+        }
+    }
+
+    local[array_field] = serde_json::Value::Array(result);
+    serde_json::to_string(&local).unwrap_or_else(|_| local_json.to_string())
+}
+
+fn parse_key_to_org_file(key: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = key.split('/').collect();
+    if parts.len() >= 2 {
+        let org_id = parts[0].to_string();
+        let file_name = parts[parts.len() - 1].to_string();
+        Some((org_id, file_name))
+    } else {
+        None
+    }
+}
+
+fn merge_payload_for_key(key: &str) -> (&'static str, &'static str) {
+    if key.contains("/tasks/") { ("tasks", "updated_at") }
+    else if key.contains("/calendar/") { ("events", "updated_at") }
+    else if key.contains("/projects/") { ("projects", "updated_at") }
+    else { ("records", "updated_at") }
+}
+
+// --- BATCH SYNC (DEC-061 + DEC-065) ---
 
 async fn flush_pending_json(app: tauri::AppHandle, state: State<'_, AppState>) {
     let pending: Vec<(String, String)> = {
         let mut guard = state.pending_json_writes.lock().unwrap();
         guard.drain().collect()
     };
-
     if pending.is_empty() { return; }
 
-    if let Ok((client, bucket)) = get_s3_client().await {
-        for (key, json) in pending {
-            let body = ByteStream::from(json.into_bytes());
-            match client.put_object().bucket(&bucket).key(&key).body(body).content_type("application/json").send().await {
-                Ok(_) => {
-                    log(&format!("Synced JSON: {}", key));
-                    // Update meta timestamp so the hourly poller does not re-download this file.
-                    if let Ok(head) = client.head_object().bucket(&bucket).key(&key).send().await {
-                        if let Some(lm) = head.last_modified() {
-                            let parts: Vec<&str> = key.split('/').collect();
-                            if parts.len() >= 2 {
-                                let org_id = parts[0];
-                                let file_name = parts[parts.len() - 1];
-                                let meta_path = get_json_meta_path(&app, org_id, file_name);
-                                let _ = std::fs::write(&meta_path, lm.to_string());
-                            }
-                        }
-                    }
+    let (client, bucket) = match get_s3_client().await {
+        Ok(c) => c,
+        Err(e) => {
+            let mut queue = state.pending_json_writes.lock().unwrap();
+            for (k, v) in pending { queue.insert(k, v); }
+            log(&format!("Flush aborted (no client): {}", e));
+            return;
+        }
+    };
+
+    for (key, local_json) in pending {
+        let bucket_for_key = bucket_for_key(&key);
+
+        let charged_bucket = match reserve_write_budget(&app, &state, bucket_for_key, 2) {
+            Ok(b) => b,
+            Err(e) => {
+                log(&format!("Flush deferred (budget): {} - {}", key, e));
+                let mut queue = state.pending_json_writes.lock().unwrap();
+                queue.insert(key, local_json);
+                continue;
+            }
+        };
+
+        let remote_json = match client.get_object().bucket(&bucket).key(&key).send().await {
+            Ok(resp) => {
+                let bytes = resp.body.collect().await.ok().map(|b| b.into_bytes());
+                bytes.and_then(|b| String::from_utf8(b.to_vec()).ok())
+            }
+            Err(e) if e.as_service_error().is_some_and(|se| se.is_no_such_key()) => None,
+            Err(_) => None,
+        };
+
+        let (array_field, ts_field) = merge_payload_for_key(&key);
+        let merged = match &remote_json {
+            Some(remote) => merge_records(&local_json, remote, array_field, "id", ts_field),
+            None => local_json.clone(),
+        };
+
+        let body = ByteStream::from(merged.clone().into_bytes());
+        match client.put_object().bucket(&bucket).key(&key).body(body).content_type("application/json").send().await {
+            Ok(resp) => {
+                let etag = resp.e_tag().unwrap_or_default().to_string();
+                if let Some((org_id, file_name)) = parse_key_to_org_file(&key) {
+                    let meta_path = get_json_meta_path(&app, &org_id, &file_name);
+                    let _ = std::fs::write(&meta_path, &etag);
+                    clear_dirty(&app, &org_id, &file_name);
+                    let local_path = get_shared_json_path(&app, &org_id, &file_name);
+                    let _ = std::fs::write(&local_path, &merged);
                 }
-                Err(e) => log(&format!("Failed to sync JSON {}: {}", key, format_s3_error(e))),
+                log(&format!("Synced JSON: {} (charged: {:?}, etag: {})", key, charged_bucket, etag));
+            }
+            Err(e) => {
+                log(&format!("PUT failed: {} - {} - re-queued", key, format_s3_error(e)));
+                let mut queue = state.pending_json_writes.lock().unwrap();
+                queue.insert(key, local_json);
             }
         }
     }
@@ -427,7 +783,6 @@ async fn flush_pending_uploads(app: tauri::AppHandle, state: State<'_, AppState>
         let mut guard = state.pending_uploads.lock().unwrap();
         guard.drain().map(|(k, (p, _))| (k, p)).collect()
     };
-
     let count = files_to_upload.len();
     if count > 0 {
         let _ = app.emit("sync-status", serde_json::json!({ "status": "flushing", "message": format!("Syncing {} files to cloud...", count) }));
@@ -436,10 +791,7 @@ async fn flush_pending_uploads(app: tauri::AppHandle, state: State<'_, AppState>
         }
         let _ = app.emit("sync-status", serde_json::json!({ "status": "success", "message": "Background sync complete." }));
     }
-
-    // Also flush JSONs
     flush_pending_json(app.clone(), state).await;
-
     Ok(())
 }
 
@@ -450,11 +802,9 @@ async fn read_local_file_as_base64(local_root: String, s3_key: String, user_path
     let safe_user_path = sanitize_prefix(&user_path);
     let relative_path = s3_key.strip_prefix(&safe_user_path).unwrap_or(&s3_key);
     let full_path = PathBuf::from(&local_root).join(relative_path);
-
     if !full_path.exists() {
         return Err("File not found locally".to_string());
     }
-
     let bytes = tokio::fs::read(&full_path).await.map_err(|e| format!("Failed to read local file: {}", e))?;
     Ok(general_purpose::STANDARD.encode(&bytes))
 }
@@ -494,7 +844,6 @@ async fn cache_file_from_cloud(app: tauri::AppHandle, state: State<'_, AppState>
     check_download_allowed(&state)?;
     let (cache_file, meta_file) = get_cache_paths(&app, &s3_key);
     let now = Local::now().timestamp();
-
     if !force_refresh && cache_file.exists() && meta_file.exists() {
         if let Ok(meta_str) = std::fs::read_to_string(&meta_file) {
             if let Ok(meta) = serde_json::from_str::<CacheMeta>(&meta_str) {
@@ -506,19 +855,17 @@ async fn cache_file_from_cloud(app: tauri::AppHandle, state: State<'_, AppState>
             }
         }
     }
-
+    check_read_allowed(&state, ApiBucket::Active)?;
     log(&format!("Cache MISS for {}. Downloading from cloud...", s3_key));
     let (client, bucket) = get_s3_client().await?;
     let resp = client.get_object().bucket(bucket).key(&s3_key).send().await.map_err(format_s3_error)?;
     let bytes = resp.body.collect().await.map_err(|e| format!("Read error: {}", e))?.into_bytes();
     let size = bytes.len() as u64;
-
     let _ = std::fs::write(&cache_file, &bytes);
     let meta = CacheMeta { s3_key: s3_key.clone(), last_modified: last_modified.clone(), cached_at: now, size };
     if let Ok(json) = serde_json::to_string(&meta) {
         let _ = std::fs::write(&meta_file, json);
     }
-
     let _ = evict_cache_if_needed(&cache_dir(&app), 500 * 1024 * 1024);
     Ok(general_purpose::STANDARD.encode(&bytes))
 }
@@ -530,16 +877,13 @@ async fn open_file_natively(app: tauri::AppHandle, state: State<'_, AppState>, s
         let safe_user_path = sanitize_prefix(&user_path);
         let relative_path = s3_key.strip_prefix(&safe_user_path).unwrap_or(&s3_key);
         let full_path = PathBuf::from(&root).join(relative_path);
-
         if full_path.exists() {
             log(&format!("Opening locally: {:?}", full_path));
             return tauri_plugin_opener::open_path(full_path, None::<&str>).map_err(|e| e.to_string());
         }
     }
-
     let (cache_file, meta_file) = get_cache_paths(&app, &s3_key);
     let now = Local::now().timestamp();
-
     if cache_file.exists() && meta_file.exists() {
         if let Ok(meta_str) = std::fs::read_to_string(&meta_file) {
             if let Ok(meta) = serde_json::from_str::<CacheMeta>(&meta_str) {
@@ -550,32 +894,28 @@ async fn open_file_natively(app: tauri::AppHandle, state: State<'_, AppState>, s
             }
         }
     }
-
+    check_read_allowed(&state, ApiBucket::Active)?;
     log(&format!("Downloading for native open: {}", s3_key));
     let (client, bucket) = get_s3_client().await?;
     let resp = client.get_object().bucket(bucket).key(&s3_key).send().await.map_err(format_s3_error)?;
     let bytes = resp.body.collect().await.map_err(|e| e.to_string())?.into_bytes();
     let size = bytes.len() as u64;
-
     let _ = std::fs::write(&cache_file, &bytes);
     let meta = CacheMeta { s3_key: s3_key.clone(), last_modified, cached_at: now, size };
     if let Ok(json) = serde_json::to_string(&meta) {
         let _ = std::fs::write(&meta_file, json);
     }
     let _ = evict_cache_if_needed(&cache_dir(&app), 500 * 1024 * 1024);
-
     tauri_plugin_opener::open_path(cache_file, None::<&str>).map_err(|e| e.to_string())
 }
 
 fn evict_cache_if_needed(dir: &PathBuf, max_bytes: u64) -> std::io::Result<()> {
     let mut entries: Vec<(PathBuf, u64, i64)> = Vec::new();
     let mut total: u64 = 0;
-
     if let Ok(rd) = std::fs::read_dir(dir) {
         for entry in rd.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some("json") { continue; }
-
             if let Ok(meta) = entry.metadata() {
                 let cached_at = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
                 total += meta.len();
@@ -583,9 +923,7 @@ fn evict_cache_if_needed(dir: &PathBuf, max_bytes: u64) -> std::io::Result<()> {
             }
         }
     }
-
     if total <= max_bytes { return Ok(()); }
-
     entries.sort_by_key(|(_, _, t)| *t);
     for (path, size, _) in entries {
         if total <= max_bytes { break; }
@@ -609,35 +947,27 @@ fn clear_file_cache(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 // --- LOCAL LISTING ---
-
 #[tauri::command]
 fn list_local_files(local_root: String, current_prefix: String, user_path: String) -> Result<Vec<S3Object>, String> {
     let base = PathBuf::from(&local_root);
     let user_base = sanitize_prefix(&user_path);
-
     let rel_prefix = current_prefix.strip_prefix(&user_base).unwrap_or("").trim_start_matches('/');
     let search_dir = base.join(rel_prefix);
-
     if !search_dir.exists() { return Ok(vec![]); }
-
     let mut objects = Vec::new();
     let entries = std::fs::read_dir(&search_dir).map_err(|e| format!("Local read error: {}", e))?;
-
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
         if name.starts_with('~') || name == ".DS_Store" { continue; }
-
         let metadata = entry.metadata().map_err(|e| e.to_string())?;
         let is_folder = metadata.is_dir();
         let key = format!("{}{}{}", current_prefix, name, if is_folder { "/" } else { "" });
-
         let last_modified = metadata.modified().ok().map(|t| {
             let dt: chrono::DateTime<chrono::Utc> = t.into();
             dt.to_rfc3339()
         });
-
         objects.push(S3Object {
             key, size: if is_folder { 0 } else { metadata.len() }, is_folder, last_modified,
         });
@@ -645,71 +975,102 @@ fn list_local_files(local_root: String, current_prefix: String, user_path: Strin
     Ok(objects)
 }
 
-// --- IT SUPPORT (PING IT) ---
-
+// --- IT SUPPORT ---
 #[tauri::command]
-async fn send_it_alert(user_name: String, user_org: String, user_dept: String, issue: String) -> Result<(), String> {
+async fn send_it_alert(app: tauri::AppHandle, state: State<'_, AppState>, user_name: String, user_org: String, user_dept: String, issue: String) -> Result<(), String> {
+    let _ = reserve_write_budget(&app, &state, ApiBucket::Active, 1)?;
     let (client, bucket) = get_s3_client().await?;
     let now = Local::now();
     let file_timestamp = now.format("%Y-%m-%d_%H-%M-%S").to_string();
     let human_timestamp = now.format("%Y-%m-%d %H:%M:%S").to_string();
     let key = format!("{}/it_alerts/{}_{}.json", user_org, file_timestamp, user_name.replace(" ", "_"));
-
     let payload = serde_json::json!({
         "user_name": user_name, "user_org": user_org, "user_dept": user_dept, "issue": issue, "timestamp": human_timestamp, "status": "open"
     });
-
     let body = ByteStream::from(serde_json::to_vec(&payload).map_err(|e| e.to_string())?);
     client.put_object().bucket(bucket).key(&key).body(body).content_type("application/json").send().await.map_err(format_s3_error)?;
     log(&format!("IT Alert saved to S3: {}", key));
     Ok(())
 }
 
-async fn poll_it_alerts(app: tauri::AppHandle) {
-    let mut last_seen_key = String::new();
-    tokio::time::sleep(Duration::from_secs(10)).await;
+async fn poll_it_alerts_once(app: &tauri::AppHandle, org_id: &str) {
+    let (client, bucket) = match get_s3_client().await {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let prefix = format!("{}/it_alerts/", org_id);
+    let cursor_path = {
+        let mut p = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+        p.push("it_alerts_cursor.txt");
+        p
+    };
+    let last_seen = std::fs::read_to_string(&cursor_path).unwrap_or_default();
 
-    loop {
-        if let Ok((client, bucket)) = get_s3_client().await {
-            if let Ok(resp) = client.list_objects_v2().bucket(&bucket).prefix("VSC Mining/it_alerts/").send().await {
-                if let Some(contents) = resp.contents {
-                    if last_seen_key.is_empty() {
-                        if let Some(newest) = contents.last() { if let Some(k) = &newest.key { last_seen_key = k.clone(); } }
-                    } else {
-                        for obj in contents {
-                            if let Some(key) = &obj.key {
-                                if key > &last_seen_key && key.ends_with(".json") {
-                                    let msg = format!("New IT Alert from {}", key.split('_').next_back().unwrap_or("User").replace(".json", ""));
-                                    let _ = app.notification().builder().title("Ubuveil IT Support").body(&msg).show();
-                                    last_seen_key = key.clone();
-                                }
-                            }
+    if let Ok(resp) = client.list_objects_v2().bucket(&bucket).prefix(&prefix).send().await {
+        if let Some(contents) = resp.contents {
+            let mut new_last = last_seen.clone();
+            if new_last.is_empty() {
+                if let Some(newest) = contents.last() {
+                    if let Some(k) = &newest.key { new_last = k.clone(); }
+                }
+            } else {
+                for obj in contents {
+                    if let Some(key) = &obj.key {
+                        if key > &new_last && key.ends_with(".json") {
+                            let msg = format!("New IT Alert from {}", key.split('/').next_back().unwrap_or("User").replace(".json", ""));
+                            let _ = app.notification().builder().title("Ubuveil IT Support").body(&msg).show();
+                            new_last = key.clone();
                         }
                     }
                 }
             }
+            if new_last != last_seen {
+                let _ = std::fs::write(&cursor_path, new_last);
+            }
         }
-        tokio::time::sleep(Duration::from_secs(3600)).await;
     }
 }
 
-// --- STORAGE USAGE & LISTING ---
+// --- STORAGE USAGE ---
+#[derive(Serialize, Deserialize)]
+struct StorageCache {
+    bytes: u64,
+    cached_at: i64,
+}
+
+fn get_storage_cache_path(app: &tauri::AppHandle) -> PathBuf {
+    let mut path = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+    path.push("storage_usage.json");
+    path
+}
 
 #[tauri::command]
-async fn get_storage_usage() -> Result<u64, String> {
+async fn get_storage_usage(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<u64, String> {
+    let cache_path = get_storage_cache_path(&app);
+    if let Ok(content) = std::fs::read_to_string(&cache_path) {
+        if let Ok(cache) = serde_json::from_str::<StorageCache>(&content) {
+            let age_secs = Local::now().timestamp() - cache.cached_at;
+            if (0..14400).contains(&age_secs) {
+                return Ok(cache.bytes);
+            }
+        }
+    }
+    check_read_allowed(&state, ApiBucket::Active)?;
     let (client, bucket) = get_s3_client().await?;
     let mut total_size = 0u64;
     let mut continuation_token: Option<String> = None;
-
     loop {
         let mut req = client.list_objects_v2().bucket(&bucket);
         if let Some(token) = &continuation_token { req = req.continuation_token(token); }
         let resp = req.send().await.map_err(format_s3_error)?;
-
         if let Some(contents) = resp.contents {
             for obj in contents { total_size += obj.size.unwrap_or(0) as u64; }
         }
         if resp.is_truncated == Some(true) { continuation_token = resp.next_continuation_token; } else { break; }
+    }
+    let cache = StorageCache { bytes: total_size, cached_at: Local::now().timestamp() };
+    if let Ok(json) = serde_json::to_string(&cache) {
+        let _ = std::fs::write(&cache_path, json);
     }
     Ok(total_size)
 }
@@ -717,11 +1078,11 @@ async fn get_storage_usage() -> Result<u64, String> {
 #[tauri::command]
 async fn list_files(state: State<'_, AppState>, prefix: Option<String>) -> Result<Vec<S3Object>, String> {
     check_download_allowed(&state)?;
+    check_read_allowed(&state, ApiBucket::Active)?;
     let raw_prefix = prefix.unwrap_or_default();
     let search_prefix = sanitize_prefix(&raw_prefix);
     let (client, bucket) = get_s3_client().await?;
     let resp = client.list_objects_v2().bucket(bucket).prefix(&search_prefix).delimiter("/").send().await.map_err(format_s3_error)?;
-
     let mut objects = Vec::new();
     if let Some(prefixes) = resp.common_prefixes {
         for p in prefixes {
@@ -754,7 +1115,8 @@ async fn list_files(state: State<'_, AppState>, prefix: Option<String>) -> Resul
 }
 
 #[tauri::command]
-async fn create_folder(folder_name: String, current_prefix: String) -> Result<(), String> {
+async fn create_folder(state: State<'_, AppState>, folder_name: String, current_prefix: String) -> Result<(), String> {
+    reserve_poll_budget_via_state(&state, ApiBucket::Active)?;
     let safe_prefix = sanitize_prefix(&current_prefix);
     let key = format!("{}{}/", safe_prefix, folder_name);
     let (client, bucket) = get_s3_client().await?;
@@ -763,7 +1125,8 @@ async fn create_folder(folder_name: String, current_prefix: String) -> Result<()
 }
 
 #[tauri::command]
-async fn delete_object(key: String) -> Result<(), String> {
+async fn delete_object(state: State<'_, AppState>, key: String) -> Result<(), String> {
+    reserve_poll_budget_via_state(&state, ApiBucket::Active)?;
     let (client, bucket) = get_s3_client().await?;
     client.delete_object().bucket(bucket).key(&key).send().await.map_err(format_s3_error)?;
     Ok(())
@@ -779,7 +1142,7 @@ async fn get_share_url(state: State<'_, AppState>, key: String) -> Result<String
 }
 
 #[tauri::command]
-async fn upload_file(app: tauri::AppHandle, file_path: String, current_prefix: String) -> Result<(), String> {
+async fn upload_file(app: tauri::AppHandle, _state: State<'_, AppState>, file_path: String, current_prefix: String) -> Result<(), String> {
     let safe_prefix = sanitize_prefix(&current_prefix);
     let file_name = Path::new(&file_path).file_name().and_then(|n| n.to_str()).ok_or("Invalid file name")?.to_string();
     let key = format!("{}{}", safe_prefix, file_name);
@@ -790,6 +1153,7 @@ async fn upload_file(app: tauri::AppHandle, file_path: String, current_prefix: S
 #[tauri::command]
 async fn download_file(app: tauri::AppHandle, state: State<'_, AppState>, key: String) -> Result<String, String> {
     check_download_allowed(&state)?;
+    check_read_allowed(&state, ApiBucket::Active)?;
     let (client, bucket) = get_s3_client().await?;
     let resp = client.get_object().bucket(bucket).key(&key).send().await.map_err(format_s3_error)?;
     let bytes = resp.body.collect().await.map_err(|e| format!("Failed to read body: {}", e))?.into_bytes();
@@ -801,7 +1165,6 @@ async fn download_file(app: tauri::AppHandle, state: State<'_, AppState>, key: S
 }
 
 // --- COMPANY PROFILE & COMPLIANCE ---
-
 #[tauri::command]
 async fn get_company_profile(org_id: String) -> Result<String, String> {
     let (client, bucket) = get_s3_client().await?;
@@ -848,13 +1211,10 @@ async fn check_compliance_alerts(org_id: String) -> Result<Vec<ComplianceAlert>,
     };
     let families = json.get("compliance_docs")
         .and_then(|v| v.as_array()).cloned().unwrap_or_default();
-
     let mut alerts = Vec::new();
     let today = Local::now().date_naive();
-
     for family in families {
         let name = family.get("name").and_then(|v| v.as_str()).unwrap_or("Unknown").to_string();
-
         let versions = family.get("versions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let mut best: Option<(String, String, String)> = None;
         for v in versions {
@@ -871,19 +1231,12 @@ async fn check_compliance_alerts(org_id: String) -> Result<Vec<ComplianceAlert>,
                         (Some(_), None) => true,
                         _ => false,
                     };
-                    if take {
-                        best = Some((issued, expiry, uploaded));
-                    }
+                    if take { best = Some((issued, expiry, uploaded)); }
                 }
             }
         }
-
-        let expiry_str = match best {
-            Some((_, e, _)) => e,
-            None => continue,
-        };
+        let expiry_str = match best { Some((_, e, _)) => e, None => continue };
         if expiry_str.is_empty() { continue; }
-
         if let Ok(expiry) = chrono::NaiveDate::parse_from_str(&expiry_str, "%Y-%m-%d") {
             let days = (expiry - today).num_days();
             if days < 0 {
@@ -908,7 +1261,6 @@ async fn upload_compliance_doc(org_id: String, doc_id: String, local_path: Strin
 }
 
 // --- AUTENTICO AUTHENTICATION ---
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct User {
     pub id: String,
@@ -975,15 +1327,12 @@ fn verify_jwt(token: &str) -> Result<JwtClaims, String> {
     let pem = include_str!("../keys/autentico-public.pem");
     let decoding_key = jsonwebtoken::DecodingKey::from_rsa_pem(pem.as_bytes())
         .map_err(|e| format!("Bad public key: {}", e))?;
-
     let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
     validation.set_issuer(&["autentico"]);
     validation.set_audience(&["ums-desktop"]);
     validation.validate_exp = true;
-
     let token_data = jsonwebtoken::decode::<JwtClaims>(token, &decoding_key, &validation)
         .map_err(|e| format!("Invalid token: {}", e))?;
-
     Ok(token_data.claims)
 }
 
@@ -1015,14 +1364,11 @@ async fn fetch_validate_and_cache_server_time(
         .post(format!("{}/api/v1/auth/validate", base_url))
         .header("X-Autentico-API-Version", "1")
         .header("Authorization", format!("Bearer {}", token))
-        .send()
-        .await
+        .send().await
         .map_err(|e| format!("Validate failed: {}", e))?;
-
     if !resp.status().is_success() {
         return Err(format!("Validate returned {}", resp.status()));
     }
-
     let body: ValidateResponse = resp.json().await.map_err(|e| e.to_string())?;
     set_last_validate(app, &body.server_time);
     Ok(body)
@@ -1032,33 +1378,30 @@ async fn fetch_validate_and_cache_server_time(
 async fn autentico_login(app: tauri::AppHandle, state: State<'_, AppState>, username: String, password: String) -> Result<LoginResponse, String> {
     let base_url = get_autentico_url()?;
     let client = reqwest::Client::new();
-
     let resp = client
         .post(format!("{}/api/v1/auth/login", base_url))
         .header("X-Autentico-API-Version", "1")
         .json(&serde_json::json!({"username": username, "password": password}))
-        .send()
-        .await
+        .send().await
         .map_err(|e| format!("Cannot reach auth server: {}", e))?;
-
     let status = resp.status();
     let body: serde_json::Value = resp.json().await.map_err(|e| format!("Bad response: {}", e))?;
-
     if !status.is_success() {
         let msg = body.get("message").and_then(|v| v.as_str()).unwrap_or("Login failed").to_string();
         return Err(msg);
     }
-
     let token = body.get("token").and_then(|v| v.as_str()).ok_or("Missing token in response")?.to_string();
     let claims = verify_jwt(&token)?;
     let user = translate_to_user(&claims)?;
-
     set_credential(KEYRING_JWT, &token)?;
     *state.sync_mode.lock().unwrap() = SyncMode::Active;
 
     if let Err(e) = fetch_validate_and_cache_server_time(&app, &client, &base_url, &token).await {
         log(&format!("Post-login validate failed (non-fatal): {}", e));
     }
+
+    let org_id = user.org.replace(" ", "_");
+    requeue_dirty_pipelines(&app, &state, &org_id);
 
     Ok(LoginResponse { token, user })
 }
@@ -1073,8 +1416,7 @@ async fn autentico_logout(state: State<'_, AppState>) -> Result<(), String> {
                     .post(format!("{}/api/v1/auth/logout", base_url))
                     .header("X-Autentico-API-Version", "1")
                     .header("Authorization", format!("Bearer {}", token))
-                    .send()
-                    .await;
+                    .send().await;
             }
         }
     }
@@ -1089,28 +1431,22 @@ async fn autentico_validate(app: tauri::AppHandle, state: State<'_, AppState>) -
     if token.is_empty() { return Err("No session".to_string()); }
     let base_url = get_autentico_url()?;
     let client = reqwest::Client::new();
-
     let resp = client
         .post(format!("{}/api/v1/auth/validate", base_url))
         .header("X-Autentico-API-Version", "1")
         .header("Authorization", format!("Bearer {}", token))
-        .send()
-        .await
+        .send().await
         .map_err(|e| format!("Cannot reach auth server: {}", e))?;
-
     let status = resp.status();
     let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-
     if status.as_u16() == 401 {
         return Err("invalid_token".to_string());
     }
     if !status.is_success() {
         return Err(format!("Auth server error: {}", status));
     }
-
     let validate: ValidateResponse = serde_json::from_value(body).map_err(|e| e.to_string())?;
     set_last_validate(&app, &validate.server_time);
-
     let mut mode = state.sync_mode.lock().unwrap();
     if validate.status == "suspended" {
         *mode = SyncMode::UploadOnly;
@@ -1119,7 +1455,6 @@ async fn autentico_validate(app: tauri::AppHandle, state: State<'_, AppState>) -
     } else {
         *mode = SyncMode::Active;
     }
-
     Ok(validate)
 }
 
@@ -1129,34 +1464,26 @@ async fn autentico_refresh(app: tauri::AppHandle, state: State<'_, AppState>) ->
     if token.is_empty() { return Err("No session".to_string()); }
     let base_url = get_autentico_url()?;
     let client = reqwest::Client::new();
-
     let resp = client
         .post(format!("{}/api/v1/auth/refresh", base_url))
         .header("X-Autentico-API-Version", "1")
         .header("Authorization", format!("Bearer {}", token))
-        .send()
-        .await
+        .send().await
         .map_err(|e| format!("Cannot reach auth server: {}", e))?;
-
     let status = resp.status();
     let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-
     if !status.is_success() {
         let msg = body.get("message").and_then(|v| v.as_str()).unwrap_or("Refresh failed").to_string();
         return Err(msg);
     }
-
     let new_token = body.get("token").and_then(|v| v.as_str()).ok_or("Missing token")?.to_string();
     let claims = verify_jwt(&new_token)?;
     let user = translate_to_user(&claims)?;
-
     set_credential(KEYRING_JWT, &new_token)?;
     *state.sync_mode.lock().unwrap() = SyncMode::Active;
-
     if let Err(e) = fetch_validate_and_cache_server_time(&app, &client, &base_url, &new_token).await {
         log(&format!("Post-refresh validate failed (non-fatal): {}", e));
     }
-
     Ok(LoginResponse { token: new_token, user })
 }
 
@@ -1166,31 +1493,20 @@ async fn get_cached_user(app: tauri::AppHandle) -> Result<Option<User>, String> 
         Ok(t) if !t.is_empty() => t,
         _ => return Ok(None),
     };
-
     let claims = match verify_jwt(&token) {
         Ok(c) => c,
-        Err(e) => {
-            log(&format!("Cached JWT verify failed: {}", e));
-            return Ok(None);
-        }
+        Err(e) => { log(&format!("Cached JWT verify failed: {}", e)); return Ok(None); }
     };
-
     let now = chrono::Utc::now().timestamp();
-    if claims.exp <= now {
-        return Ok(None);
-    }
-
+    if claims.exp <= now { return Ok(None); }
     if let Some(last) = get_last_validate(&app) {
         let elapsed = chrono::Utc::now().signed_duration_since(last);
-        if elapsed.num_days() > 30 {
-            return Ok(None);
-        }
+        if elapsed.num_days() > 30 { return Ok(None); }
     }
-
     Ok(Some(translate_to_user(&claims)?))
 }
 
-// --- SHARED JSON CACHE HELPERS ---
+// --- SHARED JSON PATH HELPERS ---
 fn get_shared_json_path(app: &tauri::AppHandle, org_id: &str, file_name: &str) -> PathBuf {
     let mut path = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
     path.push("shared");
@@ -1210,7 +1526,6 @@ fn get_json_meta_path(app: &tauri::AppHandle, org_id: &str, file_name: &str) -> 
 }
 
 // --- TASKS PIPELINE ---
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Task {
     pub id: String,
@@ -1251,18 +1566,16 @@ async fn read_tasks(app: tauri::AppHandle, org_id: String, force_refresh: bool) 
         let key = format!("{}/shared/tasks/tasks.json", org_id);
         match client.get_object().bucket(&bucket).key(&key).send().await {
             Ok(resp) => {
-                let lm = resp.last_modified().map(|t| t.to_string());
+                let etag = resp.e_tag().unwrap_or_default().to_string();
                 let bytes = resp.body.collect().await.map_err(|e| e.to_string())?.into_bytes();
                 json = String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())?;
                 std::fs::write(&local_path, &json).map_err(|e| e.to_string())?;
-                if let Some(lm) = lm { let _ = std::fs::write(&meta_path, lm); }
+                if !etag.is_empty() { let _ = std::fs::write(&meta_path, etag); }
             }
-            // File does not exist in the cloud yet: start empty and cache it locally
-            Err(e) if e.as_service_error().map_or(false, |se| se.is_no_such_key()) => {
+            Err(e) if e.as_service_error().is_some_and(|se| se.is_no_such_key()) => {
                 json = r#"{"schema_version":1,"tasks":[]}"#.to_string();
                 let _ = std::fs::write(&local_path, &json);
             }
-            // Any other failure: report it and leave the local cache alone
             Err(e) => return Err(format_s3_error(e)),
         }
     }
@@ -1270,7 +1583,6 @@ async fn read_tasks(app: tauri::AppHandle, org_id: String, force_refresh: bool) 
     let mut data: TasksData = serde_json::from_str(&json).unwrap_or(TasksData { schema_version: 1, tasks: vec![] });
     let now = Utc::now();
     let mut changed = false;
-
     for task in &mut data.tasks {
         if task.status == "done" && !task.archived {
             if let Some(completed_str) = &task.completed_at {
@@ -1284,13 +1596,8 @@ async fn read_tasks(app: tauri::AppHandle, org_id: String, force_refresh: bool) 
             }
         }
     }
-
     let final_json = serde_json::to_string(&data).map_err(|e| e.to_string())?;
-
-    if changed {
-        let _ = std::fs::write(&local_path, &final_json);
-    }
-
+    if changed { let _ = std::fs::write(&local_path, &final_json); }
     Ok(final_json)
 }
 
@@ -1298,11 +1605,10 @@ async fn read_tasks(app: tauri::AppHandle, org_id: String, force_refresh: bool) 
 async fn write_tasks(app: tauri::AppHandle, state: State<'_, AppState>, org_id: String, tasks_json: String) -> Result<(), String> {
     let local_path = get_shared_json_path(&app, &org_id, "tasks.json");
     std::fs::write(&local_path, &tasks_json).map_err(|e| e.to_string())?;
-
+    mark_dirty(&app, &org_id, "tasks.json");
     let mut queue = state.pending_json_writes.lock().unwrap();
     queue.insert(format!("{}/shared/tasks/tasks.json", org_id), tasks_json);
     let _ = app.emit("sync-status", serde_json::json!({ "status": "pending", "message": "Task changes queued for sync." }));
-
     Ok(())
 }
 
@@ -1310,24 +1616,19 @@ async fn write_tasks(app: tauri::AppHandle, state: State<'_, AppState>, org_id: 
 async fn fetch_autentico_users() -> Result<String, String> {
     let base_url = get_autentico_url()?;
     let admin_token = std::env::var("AUTENTICO_ADMIN_TOKEN").unwrap_or_else(|_| "".to_string());
-    
     let client = reqwest::Client::new();
     let resp = client
         .get(format!("{}/api/v1/admin/users", base_url))
         .header("X-Autentico-Admin-Token", admin_token)
-        .send()
-        .await
+        .send().await
         .map_err(|e| format!("Cannot reach auth server: {}", e))?;
-
     if !resp.status().is_success() {
         return Err(format!("Failed to fetch users: {}", resp.status()));
     }
-
     resp.text().await.map_err(|e| e.to_string())
 }
 
 // --- CALENDAR PIPELINE ---
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CalendarEvent {
     pub id: String,
@@ -1348,6 +1649,8 @@ pub struct CalendarEvent {
     pub created_by: String,
     pub attendees: Vec<String>,
     pub recurrence: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
 }
 
 fn default_location_type() -> String { "tbd".to_string() }
@@ -1362,35 +1665,29 @@ pub struct CalendarData {
 async fn read_calendar(app: tauri::AppHandle, org_id: String, force_refresh: bool) -> Result<String, String> {
     let local_path = get_shared_json_path(&app, &org_id, "events.json");
     let meta_path = get_json_meta_path(&app, &org_id, "events.json");
-
     if !force_refresh && local_path.exists() {
         if let Ok(local_data) = std::fs::read_to_string(&local_path) {
             return Ok(local_data);
         }
     }
-
     let (client, bucket) = get_s3_client().await?;
     let key = format!("{}/shared/calendar/events.json", org_id);
-
     let json = match client.get_object().bucket(&bucket).key(&key).send().await {
         Ok(resp) => {
-            let lm = resp.last_modified().map(|t| t.to_string());
+            let etag = resp.e_tag().unwrap_or_default().to_string();
             let bytes = resp.body.collect().await.map_err(|e| e.to_string())?.into_bytes();
             let json = String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())?;
             std::fs::write(&local_path, &json).map_err(|e| e.to_string())?;
-            if let Some(lm) = lm { let _ = std::fs::write(&meta_path, lm); }
+            if !etag.is_empty() { let _ = std::fs::write(&meta_path, etag); }
             json
         }
-        // File does not exist in the cloud yet: start empty and cache it locally
-        Err(e) if e.as_service_error().map_or(false, |se| se.is_no_such_key()) => {
+        Err(e) if e.as_service_error().is_some_and(|se| se.is_no_such_key()) => {
             let json = r#"{"schema_version":1,"events":[]}"#.to_string();
             let _ = std::fs::write(&local_path, &json);
             json
         }
-        // Any other failure: report it and leave the local cache alone
         Err(e) => return Err(format_s3_error(e)),
     };
-
     Ok(json)
 }
 
@@ -1398,16 +1695,14 @@ async fn read_calendar(app: tauri::AppHandle, org_id: String, force_refresh: boo
 async fn write_calendar(app: tauri::AppHandle, state: State<'_, AppState>, org_id: String, calendar_json: String) -> Result<(), String> {
     let local_path = get_shared_json_path(&app, &org_id, "events.json");
     std::fs::write(&local_path, &calendar_json).map_err(|e| e.to_string())?;
-
+    mark_dirty(&app, &org_id, "events.json");
     let mut queue = state.pending_json_writes.lock().unwrap();
     queue.insert(format!("{}/shared/calendar/events.json", org_id), calendar_json);
     let _ = app.emit("sync-status", serde_json::json!({ "status": "pending", "message": "Calendar changes queued for sync." }));
-
     Ok(())
 }
 
-// --- PROJECTS PIPELINE (Stage 08) ---
-
+// --- PROJECTS PIPELINE ---
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Project {
     pub id: String,
@@ -1435,32 +1730,29 @@ pub struct ProjectsData {
 async fn read_projects(app: tauri::AppHandle, org_id: String, force_refresh: bool) -> Result<String, String> {
     let local_path = get_shared_json_path(&app, &org_id, "projects.json");
     let meta_path = get_json_meta_path(&app, &org_id, "projects.json");
-
     let mut json = if !force_refresh && local_path.exists() {
         std::fs::read_to_string(&local_path).unwrap_or_default()
     } else {
         String::new()
     };
-
     if json.is_empty() {
         let (client, bucket) = get_s3_client().await?;
         let key = format!("{}/shared/projects/projects.json", org_id);
         match client.get_object().bucket(&bucket).key(&key).send().await {
             Ok(resp) => {
-                let lm = resp.last_modified().map(|t| t.to_string());
+                let etag = resp.e_tag().unwrap_or_default().to_string();
                 let bytes = resp.body.collect().await.map_err(|e| e.to_string())?.into_bytes();
                 json = String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())?;
                 std::fs::write(&local_path, &json).map_err(|e| e.to_string())?;
-                if let Some(lm) = lm { let _ = std::fs::write(&meta_path, lm); }
+                if !etag.is_empty() { let _ = std::fs::write(&meta_path, etag); }
             }
-            Err(e) if e.as_service_error().map_or(false, |se| se.is_no_such_key()) => {
+            Err(e) if e.as_service_error().is_some_and(|se| se.is_no_such_key()) => {
                 json = r#"{"schema_version":1,"projects":[]}"#.to_string();
                 let _ = std::fs::write(&local_path, &json);
             }
             Err(e) => return Err(format_s3_error(e)),
         }
     }
-
     Ok(json)
 }
 
@@ -1468,19 +1760,23 @@ async fn read_projects(app: tauri::AppHandle, org_id: String, force_refresh: boo
 async fn write_projects(app: tauri::AppHandle, state: State<'_, AppState>, org_id: String, projects_json: String) -> Result<(), String> {
     let local_path = get_shared_json_path(&app, &org_id, "projects.json");
     std::fs::write(&local_path, &projects_json).map_err(|e| e.to_string())?;
-
+    mark_dirty(&app, &org_id, "projects.json");
     let mut queue = state.pending_json_writes.lock().unwrap();
     queue.insert(format!("{}/shared/projects/projects.json", org_id), projects_json);
     let _ = app.emit("sync-status", serde_json::json!({ "status": "pending", "message": "Project changes queued for sync." }));
-
     Ok(())
 }
 
-// --- TAURI RUN ---
-
+// --- RUN ---
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_log::Builder::new()
             .targets([
                 tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
@@ -1499,6 +1795,8 @@ pub fn run() {
             pending_uploads: Mutex::new(HashMap::new()),
             pending_json_writes: Mutex::new(HashMap::new()),
             sync_mode: Mutex::new(SyncMode::Active),
+            budget: Mutex::new(BudgetTracker::new_for_today()),
+            last_poll_at: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             list_files, list_local_files, create_folder, delete_object, get_share_url, read_local_file_as_base64,
@@ -1514,10 +1812,16 @@ pub fn run() {
         ])
         .setup(|app| {
             log("UMS backend ready");
+
+            let loaded_budget = load_budget(app.handle());
+            {
+                let state = app.state::<AppState>();
+                *state.budget.lock().unwrap() = loaded_budget;
+            }
+
             let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let show_i = MenuItem::with_id(app, "show", "Open Ubuveil MS", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
-
             let _tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
                 .menu(&menu)
@@ -1534,18 +1838,12 @@ pub fn run() {
                     }
                 }).build(app)?;
 
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                poll_it_alerts(handle.clone()).await;
-            });
-
-            // Background Loop: Flushes File Uploads (every 60s) and JSON Saves (every 60s)
+            // Flush loop (60s)
             let flush_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     let state = flush_handle.state::<AppState>();
-                    
                     let has_json = {
                         let guard = state.pending_json_writes.lock().unwrap();
                         !guard.is_empty()
@@ -1553,7 +1851,6 @@ pub fn run() {
                     if has_json {
                         flush_pending_json(flush_handle.clone(), flush_handle.state::<AppState>()).await;
                     }
-
                     let mut to_flush = Vec::new();
                     {
                         let mut guard = state.pending_uploads.lock().unwrap();
@@ -1565,9 +1862,7 @@ pub fn run() {
                                 keys_to_remove.push(k.clone());
                             }
                         }
-                        for k in keys_to_remove {
-                            guard.remove(&k);
-                        }
+                        for k in keys_to_remove { guard.remove(&k); }
                     }
                     if !to_flush.is_empty() {
                         let _ = flush_handle.emit("sync-status", serde_json::json!({ "status": "flushing", "message": format!("Syncing {} files...", to_flush.len()) }));
@@ -1579,31 +1874,63 @@ pub fn run() {
                 }
             });
 
-            // Hourly Multi-User Sync Poller (tasks, calendar, projects)
+            // Pipeline poller
             let poll_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(60)).await;
                 loop {
-                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    let state = poll_handle.state::<AppState>();
+                    let level = {
+                        let tracker = state.budget.lock().unwrap();
+                        tracker.active_level()
+                    };
+
+                    let required_interval = match level {
+                        BudgetLevel::Normal => Duration::from_secs(3600),
+                        BudgetLevel::Slowed => Duration::from_secs(7200),
+                        _ => Duration::from_secs(1800),
+                    };
+
+                    let elapsed_ok = {
+                        let guard = state.last_poll_at.lock().unwrap();
+                        match *guard {
+                            Some(t) => t.elapsed() >= required_interval,
+                            None => true,
+                        }
+                    };
+
+                    if !elapsed_ok {
+                        tokio::time::sleep(Duration::from_secs(1800)).await;
+                        continue;
+                    }
+
+                    if matches!(level, BudgetLevel::Paused | BudgetLevel::LocalOnly | BudgetLevel::Blocked) {
+                        log(&format!("Poller skipped (budget level: {:?})", level));
+                        tokio::time::sleep(Duration::from_secs(1800)).await;
+                        continue;
+                    }
 
                     let has_pending = {
-                        let state = poll_handle.state::<AppState>();
                         let guard = state.pending_json_writes.lock().unwrap();
                         !guard.is_empty()
                     };
-                    if has_pending { continue; }
+                    if has_pending {
+                        tokio::time::sleep(Duration::from_secs(1800)).await;
+                        continue;
+                    }
 
                     let token = match get_credential(KEYRING_JWT) {
                         Ok(t) if !t.is_empty() => t,
-                        _ => continue,
+                        _ => { tokio::time::sleep(Duration::from_secs(1800)).await; continue; }
                     };
                     let user = match verify_jwt(&token).and_then(|c| translate_to_user(&c)) {
                         Ok(u) => u,
-                        Err(_) => continue,
+                        Err(_) => { tokio::time::sleep(Duration::from_secs(1800)).await; continue; }
                     };
                     let org_id = user.org.replace(" ", "_");
                     let (client, bucket) = match get_s3_client().await {
                         Ok(c) => c,
-                        Err(_) => continue,
+                        Err(_) => { tokio::time::sleep(Duration::from_secs(1800)).await; continue; }
                     };
 
                     for (file_name, s3_path, event) in [
@@ -1611,18 +1938,38 @@ pub fn run() {
                         ("events.json", "calendar/events.json", "calendar"),
                         ("projects.json", "projects/projects.json", "projects"),
                     ] {
+                        if is_dirty(&poll_handle, &org_id, file_name) {
+                            log(&format!("Poller skipping {} — dirty flag present", file_name));
+                            continue;
+                        }
+
+                        {
+                            let st = poll_handle.state::<AppState>();
+                            if reserve_poll_budget(&poll_handle, &st, ApiBucket::Active).is_err() {
+                                log("Poller budget exhausted, aborting cycle");
+                                break;
+                            }
+                        }
+
                         let key = format!("{}/shared/{}", org_id, s3_path);
                         let head = match client.head_object().bucket(&bucket).key(&key).send().await {
                             Ok(h) => h,
                             Err(_) => continue,
                         };
-                        let remote_lm = match head.last_modified() {
-                            Some(lm) => lm.to_string(),
+                        let remote_etag = match head.e_tag() {
+                            Some(e) => e.to_string(),
                             None => continue,
                         };
                         let meta_path = get_json_meta_path(&poll_handle, &org_id, file_name);
-                        if std::fs::read_to_string(&meta_path).unwrap_or_default().trim() == remote_lm {
+                        if std::fs::read_to_string(&meta_path).unwrap_or_default().trim() == remote_etag {
                             continue;
+                        }
+
+                        {
+                            let st = poll_handle.state::<AppState>();
+                            if reserve_poll_budget(&poll_handle, &st, ApiBucket::Active).is_err() {
+                                break;
+                            }
                         }
 
                         let resp = match client.get_object().bucket(&bucket).key(&key).send().await {
@@ -1639,19 +1986,40 @@ pub fn run() {
                         };
                         if serde_json::from_str::<serde_json::Value>(&json).is_err() { continue; }
 
-                        let queued = {
-                            let state = poll_handle.state::<AppState>();
-                            let guard = state.pending_json_writes.lock().unwrap();
-                            guard.contains_key(&key)
-                        };
-                        if queued { continue; }
+                        if is_dirty(&poll_handle, &org_id, file_name) { continue; }
 
                         let local_path = get_shared_json_path(&poll_handle, &org_id, file_name);
                         if std::fs::write(&local_path, &json).is_ok() {
-                            let _ = std::fs::write(&meta_path, &remote_lm);
+                            let _ = std::fs::write(&meta_path, &remote_etag);
                             let _ = poll_handle.emit("pipeline-updated", event);
                         }
                     }
+
+                    {
+                        let st = poll_handle.state::<AppState>();
+                        *st.last_poll_at.lock().unwrap() = Some(Instant::now());
+                    }
+
+                    tokio::time::sleep(Duration::from_secs(1800)).await;
+                }
+            });
+
+            // IT alerts poller (4h interval, org-scoped)
+            let alerts_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                loop {
+                    let token = match get_credential(KEYRING_JWT) {
+                        Ok(t) if !t.is_empty() => t,
+                        _ => { tokio::time::sleep(Duration::from_secs(14400)).await; continue; }
+                    };
+                    let user = match verify_jwt(&token).and_then(|c| translate_to_user(&c)) {
+                        Ok(u) => u,
+                        Err(_) => { tokio::time::sleep(Duration::from_secs(14400)).await; continue; }
+                    };
+                    let org_id = user.org.replace(" ", "_");
+                    poll_it_alerts_once(&alerts_handle, &org_id).await;
+                    tokio::time::sleep(Duration::from_secs(14400)).await;
                 }
             });
 

@@ -1,12 +1,12 @@
 // Path: ums-app/src/pages/Projects.tsx
-// Purpose: Live Projects Kanban with search, filter, sort, inline task creation, and archive.
+// Purpose: Live Projects Kanban with cross-module navigation, search, filter, sort, inline task creation.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { useOutletContext } from 'react-router-dom';
+import { useOutletContext, useLocation, useNavigate } from 'react-router-dom';
 import { listen } from '@tauri-apps/api/event';
 import { DragDropContext, Droppable, Draggable, DropResult } from '@hello-pangea/dnd';
-import { Plus, Archive, X, Save, Trash2, RefreshCw, Building2, Search, CheckSquare, AlertTriangle, Clock } from 'lucide-react';
+import { Plus, Archive, X, Save, Trash2, RefreshCw, Building2, Search, CheckSquare, AlertTriangle, Clock, ExternalLink } from 'lucide-react';
 import { useToast } from '../context/ToastContext';
 
 interface Project {
@@ -25,31 +25,15 @@ interface Project {
     archived: boolean;
 }
 
-interface RosterUser {
-    id: string;
-    name: string;
-    role: string;
-}
+interface RosterUser { id: string; name: string; role: string; }
 
 interface Task {
-    id: string;
-    title: string;
-    description: string;
-    category: string;
-    status: string;
-    priority: string;
-    assignee_id: string;
-    created_by: string;
-    project_id: string | null;
-    due_date: string | null;
-    completed_at: string | null;
-    archived: boolean;
-    blocked_reason: string | null;
-    updated_at: string;
+    id: string; title: string; description: string; category: string; status: string; priority: string;
+    assignee_id: string; created_by: string; project_id: string | null; due_date: string | null;
+    completed_at: string | null; archived: boolean; blocked_reason: string | null; updated_at: string;
 }
 
 const AVATAR_COLORS = ['#EB6F65', '#4a3b6b', '#2BB673', '#F5AB82', '#6ee7a0', '#9B59B6', '#4B9CD3', '#D4A017'];
-
 const KANBAN_COLUMNS = [
     { id: 'todo', title: 'To Do' },
     { id: 'in_progress', title: 'In Progress' },
@@ -63,6 +47,8 @@ type SortKey = 'newest' | 'priority' | 'due' | 'name';
 export default function Projects() {
     const { user } = useOutletContext<any>();
     const { toast } = useToast();
+    const location = useLocation();
+    const navigate = useNavigate();
     const orgId = (user?.org || '').replace(/ /g, '_');
 
     const [projects, setProjects] = useState<Project[]>([]);
@@ -77,22 +63,28 @@ export default function Projects() {
     const [sortBy, setSortBy] = useState<SortKey>('newest');
 
     const [isCreateOpen, setIsCreateOpen] = useState(false);
-    const [newProject, setNewProject] = useState({
-        name: '', description: '', client_name: '', priority: 'medium',
-        project_manager_id: '', start_date: '', target_end_date: ''
-    });
+    const [newProject, setNewProject] = useState({ name: '', description: '', client_name: '', priority: 'medium', project_manager_id: '', start_date: '', target_end_date: '' });
 
     const [selectedProject, setSelectedProject] = useState<Project | null>(null);
     const [editProject, setEditProject] = useState<Project | null>(null);
     const [quickTask, setQuickTask] = useState({ title: '', assignee_id: '', due_date: '' });
     const [addingTask, setAddingTask] = useState(false);
 
+    const pendingOpenRef = useRef<string | null>(null);
+
+    useEffect(() => {
+        const state = location.state as any;
+        if (state?.openProjectId) {
+            pendingOpenRef.current = state.openProjectId;
+            navigate(location.pathname, { replace: true, state: {} });
+        }
+    }, [location.state, navigate]);
+
     const fetchProjects = async (force = false) => {
         if (force) setIsRefreshing(true);
         try {
             const raw = await invoke<string>('read_projects', { orgId, forceRefresh: force });
-            const parsed = JSON.parse(raw);
-            setProjects(parsed.projects || []);
+            setProjects(JSON.parse(raw).projects || []);
         } catch (err) {
             toast(`Failed to load projects: ${err}`, 'error');
         } finally {
@@ -113,8 +105,7 @@ export default function Projects() {
     const fetchTasks = async () => {
         try {
             const raw = await invoke<string>('read_tasks', { orgId, forceRefresh: false });
-            const parsed = JSON.parse(raw);
-            setTasks(parsed.tasks || []);
+            setTasks(JSON.parse(raw).tasks || []);
         } catch (err) {
             console.error('Failed to load tasks', err);
         }
@@ -124,14 +115,21 @@ export default function Projects() {
         fetchProjects(false);
         fetchRoster();
         fetchTasks();
-
         const unlisten = listen<string>('pipeline-updated', (event) => {
             if (event.payload === 'projects') fetchProjects(false);
             if (event.payload === 'tasks') fetchTasks();
         });
-
         return () => { unlisten.then(f => f()); };
     }, [orgId]);
+
+    // Handle pending open from navigation
+    useEffect(() => {
+        if (!pendingOpenRef.current || loading || projects.length === 0) return;
+        const id = pendingOpenRef.current;
+        pendingOpenRef.current = null;
+        const project = projects.find(p => p.id === id);
+        if (project) { setSelectedProject(project); setEditProject(project); }
+    }, [projects, loading]);
 
     const saveProjects = async (updatedProjects: Project[]) => {
         setProjects(updatedProjects);
@@ -154,36 +152,20 @@ export default function Projects() {
     };
 
     const canWrite = ['super_admin', 'devops_admin', 'pm', 'pa'].includes(user.role);
-
-    const canEditProject = (project: Project) => {
-        return project.created_by === user.id || ['super_admin', 'devops_admin', 'pm'].includes(user.role);
-    };
-
-    const canDragProject = (_project: Project) => {
-        return canWrite;
-    };
+    const canEditProject = (project: Project) => project.created_by === user.id || ['super_admin', 'devops_admin', 'pm'].includes(user.role);
+    const canDragProject = (_project: Project) => canWrite;
 
     const handleCreateProject = async () => {
         if (!newProject.name) { toast('Project name is required', 'error'); return; }
         if (!newProject.project_manager_id) { toast('Project manager is required', 'error'); return; }
-
         const now = new Date().toISOString();
         const project: Project = {
-            id: `prj-${Date.now()}`,
-            name: newProject.name,
-            description: newProject.description,
-            status: 'todo',
-            priority: newProject.priority,
-            client_name: newProject.client_name,
+            id: `prj-${Date.now()}`, name: newProject.name, description: newProject.description,
+            status: 'todo', priority: newProject.priority, client_name: newProject.client_name,
             project_manager_id: newProject.project_manager_id,
-            start_date: newProject.start_date || null,
-            target_end_date: newProject.target_end_date || null,
-            created_by: user.id,
-            created_at: now,
-            updated_at: now,
-            archived: false,
+            start_date: newProject.start_date || null, target_end_date: newProject.target_end_date || null,
+            created_by: user.id, created_at: now, updated_at: now, archived: false,
         };
-
         await saveProjects([project, ...projects]);
         setIsCreateOpen(false);
         setNewProject({ name: '', description: '', client_name: '', priority: 'medium', project_manager_id: '', start_date: '', target_end_date: '' });
@@ -202,7 +184,6 @@ export default function Projects() {
     const handleDelete = async () => {
         if (!selectedProject || !canEditProject(selectedProject)) return;
         if (!window.confirm('Delete this project permanently? Tasks linked to it will not be deleted.')) return;
-
         await saveProjects(projects.filter(p => p.id !== selectedProject.id));
         setSelectedProject(null);
         setEditProject(null);
@@ -211,11 +192,7 @@ export default function Projects() {
 
     const handleArchiveToggle = async () => {
         if (!selectedProject || !canEditProject(selectedProject)) return;
-        const updated = projects.map(p => p.id === selectedProject.id ? {
-            ...p,
-            archived: !p.archived,
-            updated_at: new Date().toISOString()
-        } : p);
+        const updated = projects.map(p => p.id === selectedProject.id ? { ...p, archived: !p.archived, updated_at: new Date().toISOString() } : p);
         await saveProjects(updated);
         setSelectedProject(null);
         setEditProject(null);
@@ -223,51 +200,26 @@ export default function Projects() {
     };
 
     const handleDragEnd = async (result: DropResult) => {
-        if (!result.destination) return;
-        if (result.destination.droppableId === result.source.droppableId) return;
-
+        if (!result.destination || result.destination.droppableId === result.source.droppableId) return;
         const project = projects.find(p => p.id === result.draggableId);
         if (!project) return;
-
-        if (!canDragProject(project)) {
-            toast('You do not have permission to move this project.', 'error');
-            return;
-        }
-
+        if (!canDragProject(project)) { toast('You do not have permission to move this project.', 'error'); return; }
         const newStatus = result.destination.droppableId;
-        const updated = projects.map(p => p.id === project.id ? {
-            ...p,
-            status: newStatus,
-            updated_at: new Date().toISOString()
-        } : p);
-
+        const updated = projects.map(p => p.id === project.id ? { ...p, status: newStatus, updated_at: new Date().toISOString() } : p);
         await saveProjects(updated);
         toast(`Moved to ${newStatus.replace('_', ' ')}`, 'success');
     };
 
     const handleQuickAddTask = async () => {
         if (!editProject) return;
-        if (!quickTask.title || !quickTask.assignee_id) {
-            toast('Task title and assignee are required', 'error');
-            return;
-        }
+        if (!quickTask.title || !quickTask.assignee_id) { toast('Task title and assignee are required', 'error'); return; }
         setAddingTask(true);
         try {
             const newTask: Task = {
-                id: `tsk-${Date.now()}`,
-                title: quickTask.title,
-                description: '',
-                category: 'project',
-                status: 'todo',
-                priority: 'medium',
-                assignee_id: quickTask.assignee_id,
-                created_by: user.id,
-                project_id: editProject.id,
-                due_date: quickTask.due_date ? new Date(quickTask.due_date).toISOString() : null,
-                completed_at: null,
-                archived: false,
-                blocked_reason: null,
-                updated_at: new Date().toISOString(),
+                id: `tsk-${Date.now()}`, title: quickTask.title, description: '', category: 'project',
+                status: 'todo', priority: 'medium', assignee_id: quickTask.assignee_id, created_by: user.id,
+                project_id: editProject.id, due_date: quickTask.due_date ? new Date(quickTask.due_date).toISOString() : null,
+                completed_at: null, archived: false, blocked_reason: null, updated_at: new Date().toISOString(),
             };
             await saveTasks([newTask, ...tasks]);
             setQuickTask({ title: '', assignee_id: '', due_date: '' });
@@ -277,52 +229,30 @@ export default function Projects() {
         }
     };
 
-    const getUserName = (id: string) => {
-        const u = roster.find(r => r.id === id);
-        return u ? u.name : 'Unknown';
-    };
-
-    const getInitials = (id: string) => {
-        return getUserName(id).charAt(0).toUpperCase();
-    };
-
-    const getAvatarColor = (id: string) => {
-        let hash = 0;
-        for (let i = 0; i < id.length; i++) hash = id.charCodeAt(i) + ((hash << 5) - hash);
-        return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
-    };
-
-    const getLinkedTasks = (projectId: string) => {
-        return tasks.filter(t => t.project_id === projectId && !t.archived);
-    };
-
+    const getUserName = (id: string) => { const u = roster.find(r => r.id === id); return u ? u.name : 'Unknown'; };
+    const getInitials = (id: string) => getUserName(id).charAt(0).toUpperCase();
+    const getAvatarColor = (id: string) => { let hash = 0; for (let i = 0; i < id.length; i++) hash = id.charCodeAt(i) + ((hash << 5) - hash); return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length]; };
+    const getLinkedTasks = (projectId: string) => tasks.filter(t => t.project_id === projectId && !t.archived);
     const getProjectProgress = (projectId: string) => {
         const linked = getLinkedTasks(projectId);
         if (linked.length === 0) return null;
         const done = linked.filter(t => t.status === 'done').length;
         return { done, total: linked.length, percent: Math.round((done / linked.length) * 100) };
     };
-
     const isOverdue = (dateStr: string | null) => {
         if (!dateStr) return false;
-        const d = new Date(dateStr);
-        d.setHours(0, 0, 0, 0);
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
+        const d = new Date(dateStr); d.setHours(0, 0, 0, 0);
+        const today = new Date(); today.setHours(0, 0, 0, 0);
         return d < today;
     };
-
     const isSoon = (dateStr: string | null) => {
         if (!dateStr) return false;
         const d = new Date(dateStr);
-        const now = new Date();
-        const diff = d.getTime() - now.getTime();
-        const days = diff / (1000 * 60 * 60 * 24);
+        const days = (d.getTime() - new Date().getTime()) / (1000 * 60 * 60 * 24);
         return days >= 0 && days <= 3;
     };
 
     const visibleProjects = projects.filter(p => showArchived ? p.archived : !p.archived);
-
     const filteredProjects = visibleProjects
         .filter(p => {
             if (searchQuery) {
@@ -335,10 +265,7 @@ export default function Projects() {
             return true;
         })
         .sort((a, b) => {
-            if (sortBy === 'priority') {
-                const order: Record<string, number> = { high: 0, medium: 1, low: 2 };
-                return (order[a.priority] ?? 1) - (order[b.priority] ?? 1);
-            }
+            if (sortBy === 'priority') { const order: Record<string, number> = { high: 0, medium: 1, low: 2 }; return (order[a.priority] ?? 1) - (order[b.priority] ?? 1); }
             if (sortBy === 'due') {
                 if (!a.target_end_date) return 1;
                 if (!b.target_end_date) return -1;
@@ -380,53 +307,23 @@ export default function Projects() {
                     <button className={`outline-btn ${showArchived ? 'active' : ''}`} onClick={() => setShowArchived(!showArchived)} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                         <Archive size={16} /> {showArchived ? 'Show Active' : 'Show Archived'}
                     </button>
-                    {canWrite && (
-                        <button className="action-btn" onClick={() => setIsCreateOpen(true)} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                            <Plus size={16} /> New Project
-                        </button>
-                    )}
+                    {canWrite && <button className="action-btn" onClick={() => setIsCreateOpen(true)} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}><Plus size={16} /> New Project</button>}
                 </div>
             </div>
 
-            {/* Filter Bar */}
             <div className="glass-panel" style={{ padding: '12px 16px', marginBottom: '24px', display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
                 <div className="search-bar" style={{ flex: 1, minWidth: '200px', maxWidth: '400px', height: '36px' }}>
                     <Search size={14} color="var(--ubv-text-muted)" style={{ marginRight: '8px', flexShrink: 0 }} />
-                    <input
-                        type="text"
-                        placeholder="Search projects or clients..."
-                        className="search-input"
-                        value={searchQuery}
-                        onChange={e => setSearchQuery(e.target.value)}
-                    />
+                    <input type="text" placeholder="Search projects or clients..." className="search-input" value={searchQuery} onChange={e => setSearchQuery(e.target.value)} />
                 </div>
-
                 <div style={{ display: 'flex', gap: '4px', background: 'rgba(128,128,128,0.1)', padding: '4px', borderRadius: '8px' }}>
                     {(['all', 'active', 'high', 'overdue'] as FilterKey[]).map(f => (
-                        <button
-                            key={f}
-                            onClick={() => setActiveFilter(f)}
-                            className={`text-btn ${activeFilter === f ? 'active' : ''}`}
-                            style={{
-                                padding: '6px 12px',
-                                borderRadius: '6px',
-                                fontSize: '12px',
-                                background: activeFilter === f ? 'var(--ubv-bg-elevated)' : 'transparent',
-                                color: activeFilter === f ? 'var(--ubv-text-main)' : 'var(--ubv-text-muted)',
-                                textDecoration: 'none'
-                            }}
-                        >
+                        <button key={f} onClick={() => setActiveFilter(f)} className={`text-btn ${activeFilter === f ? 'active' : ''}`} style={{ padding: '6px 12px', borderRadius: '6px', fontSize: '12px', background: activeFilter === f ? 'var(--ubv-bg-elevated)' : 'transparent', color: activeFilter === f ? 'var(--ubv-text-main)' : 'var(--ubv-text-muted)', textDecoration: 'none' }}>
                             {f === 'all' ? 'All' : f === 'active' ? 'Active' : f === 'high' ? 'High Priority' : 'Overdue'}
                         </button>
                     ))}
                 </div>
-
-                <select
-                    className="form-input"
-                    value={sortBy}
-                    onChange={e => setSortBy(e.target.value as SortKey)}
-                    style={{ width: 'auto', padding: '8px 32px 8px 12px', fontSize: '12px', minWidth: '140px' }}
-                >
+                <select className="form-input" value={sortBy} onChange={e => setSortBy(e.target.value as SortKey)} style={{ width: 'auto', padding: '8px 32px 8px 12px', fontSize: '12px', minWidth: '140px' }}>
                     <option value="newest">Sort: Newest</option>
                     <option value="priority">Sort: Priority</option>
                     <option value="due">Sort: Due Date</option>
@@ -438,41 +335,13 @@ export default function Projects() {
                 <div className="glass-panel" style={{ padding: '24px', marginBottom: '24px', border: '1px solid var(--ubv-brand-gradient-start)' }}>
                     <h3 style={{ fontSize: '18px', marginBottom: '16px' }}>Create New Project</h3>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '16px' }}>
-                        <div className="form-group">
-                            <label>Project Name</label>
-                            <input type="text" className="form-input" value={newProject.name} onChange={e => setNewProject({ ...newProject, name: e.target.value })} placeholder="e.g. North Shaft Expansion" />
-                        </div>
-                        <div className="form-group">
-                            <label>Client</label>
-                            <input type="text" className="form-input" value={newProject.client_name} onChange={e => setNewProject({ ...newProject, client_name: e.target.value })} placeholder="e.g. Anglo American Platinum" />
-                        </div>
-                        <div className="form-group">
-                            <label>Priority</label>
-                            <select className="form-input" value={newProject.priority} onChange={e => setNewProject({ ...newProject, priority: e.target.value })}>
-                                <option value="low">Low</option>
-                                <option value="medium">Medium</option>
-                                <option value="high">High</option>
-                            </select>
-                        </div>
-                        <div className="form-group">
-                            <label>Project Manager</label>
-                            <select className="form-input" value={newProject.project_manager_id} onChange={e => setNewProject({ ...newProject, project_manager_id: e.target.value })}>
-                                <option value="">Select a user...</option>
-                                {roster.map(u => <option key={u.id} value={u.id}>{u.name} ({u.role})</option>)}
-                            </select>
-                        </div>
-                        <div className="form-group">
-                            <label>Start Date</label>
-                            <input type="date" className="form-input" value={newProject.start_date} onChange={e => setNewProject({ ...newProject, start_date: e.target.value })} />
-                        </div>
-                        <div className="form-group">
-                            <label>Target End Date</label>
-                            <input type="date" className="form-input" value={newProject.target_end_date} onChange={e => setNewProject({ ...newProject, target_end_date: e.target.value })} />
-                        </div>
-                        <div className="form-group" style={{ gridColumn: '1 / -1' }}>
-                            <label>Description</label>
-                            <textarea className="form-input" rows={2} value={newProject.description} onChange={e => setNewProject({ ...newProject, description: e.target.value })} />
-                        </div>
+                        <div className="form-group"><label>Project Name</label><input type="text" className="form-input" value={newProject.name} onChange={e => setNewProject({ ...newProject, name: e.target.value })} placeholder="e.g. North Shaft Expansion" /></div>
+                        <div className="form-group"><label>Client</label><input type="text" className="form-input" value={newProject.client_name} onChange={e => setNewProject({ ...newProject, client_name: e.target.value })} placeholder="e.g. Anglo American Platinum" /></div>
+                        <div className="form-group"><label>Priority</label><select className="form-input" value={newProject.priority} onChange={e => setNewProject({ ...newProject, priority: e.target.value })}><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></div>
+                        <div className="form-group"><label>Project Manager</label><select className="form-input" value={newProject.project_manager_id} onChange={e => setNewProject({ ...newProject, project_manager_id: e.target.value })}><option value="">Select a user...</option>{roster.map(u => <option key={u.id} value={u.id}>{u.name} ({u.role})</option>)}</select></div>
+                        <div className="form-group"><label>Start Date</label><input type="date" className="form-input" value={newProject.start_date} onChange={e => setNewProject({ ...newProject, start_date: e.target.value })} /></div>
+                        <div className="form-group"><label>Target End Date</label><input type="date" className="form-input" value={newProject.target_end_date} onChange={e => setNewProject({ ...newProject, target_end_date: e.target.value })} /></div>
+                        <div className="form-group" style={{ gridColumn: '1 / -1' }}><label>Description</label><textarea className="form-input" rows={2} value={newProject.description} onChange={e => setNewProject({ ...newProject, description: e.target.value })} /></div>
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
                         <button className="outline-btn" onClick={() => setIsCreateOpen(false)}>Cancel</button>
@@ -486,20 +355,8 @@ export default function Projects() {
                     {KANBAN_COLUMNS.map(col => (
                         <Droppable droppableId={col.id} key={col.id}>
                             {(provided, snapshot) => (
-                                <div
-                                    className="kanban-column"
-                                    ref={provided.innerRef}
-                                    {...provided.droppableProps}
-                                    style={{
-                                        background: snapshot.isDraggingOver ? 'rgba(235, 111, 101, 0.08)' : undefined,
-                                        borderColor: snapshot.isDraggingOver ? 'var(--ubv-brand-gradient-start)' : undefined,
-                                        transition: 'background 0.2s ease, border-color 0.2s ease'
-                                    }}
-                                >
-                                    <div className="kanban-header">
-                                        {col.title}
-                                        <span className="badge">{projectsByStatus[col.id]?.length || 0}</span>
-                                    </div>
+                                <div className="kanban-column" ref={provided.innerRef} {...provided.droppableProps} style={{ background: snapshot.isDraggingOver ? 'rgba(235, 111, 101, 0.08)' : undefined, borderColor: snapshot.isDraggingOver ? 'var(--ubv-brand-gradient-start)' : undefined, transition: 'background 0.2s ease, border-color 0.2s ease' }}>
+                                    <div className="kanban-header">{col.title}<span className="badge">{projectsByStatus[col.id]?.length || 0}</span></div>
                                     <div className="kanban-cards">
                                         {(projectsByStatus[col.id] || []).map((project, index) => {
                                             const editable = canDragProject(project);
@@ -509,57 +366,22 @@ export default function Projects() {
                                             return (
                                                 <Draggable draggableId={project.id} index={index} key={project.id} isDragDisabled={!editable}>
                                                     {(provided) => (
-                                                        <div
-                                                            className="kanban-card"
-                                                            ref={provided.innerRef}
-                                                            {...provided.draggableProps}
-                                                            {...provided.dragHandleProps}
-                                                            onClick={() => { setSelectedProject(project); setEditProject(project); }}
-                                                            style={{
-                                                                ...provided.draggableProps.style,
-                                                                borderLeft: project.priority === 'high' ? '3px solid var(--ubv-danger)' : project.priority === 'medium' ? '3px solid var(--ubv-warning)' : '3px solid var(--ubv-border)',
-                                                                cursor: editable ? 'grab' : 'not-allowed',
-                                                                opacity: project.status === 'done' ? 0.6 : editable ? 1 : 0.8,
-                                                                borderTop: overdue ? '1px solid var(--ubv-danger)' : undefined,
-                                                            }}
-                                                        >
+                                                        <div className="kanban-card" ref={provided.innerRef} {...provided.draggableProps} {...provided.dragHandleProps} onClick={() => { setSelectedProject(project); setEditProject(project); }} style={{ ...provided.draggableProps.style, borderLeft: project.priority === 'high' ? '3px solid var(--ubv-danger)' : project.priority === 'medium' ? '3px solid var(--ubv-warning)' : '3px solid var(--ubv-border)', cursor: editable ? 'grab' : 'not-allowed', opacity: project.status === 'done' ? 0.6 : editable ? 1 : 0.8, borderTop: overdue ? '1px solid var(--ubv-danger)' : undefined }}>
                                                             <h4 style={{ textDecoration: project.status === 'done' ? 'line-through' : 'none' }}>{project.name}</h4>
-                                                            {project.client_name && (
-                                                                <div className="marker" style={{ fontSize: '11px', marginTop: '6px', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                                                    <Building2 size={10} /> {project.client_name}
-                                                                </div>
-                                                            )}
-                                                            {progress && (
-                                                                <div style={{ marginBottom: '8px' }}>
-                                                                    <div className="progress-bar" style={{ marginBottom: '4px' }}>
-                                                                        <div className="progress-fill" style={{ width: `${progress.percent}%` }}></div>
-                                                                    </div>
-                                                                    <span className="marker" style={{ fontSize: '10px' }}>{progress.done}/{progress.total} tasks ({progress.percent}%)</span>
-                                                                </div>
-                                                            )}
+                                                            {project.client_name && <div className="marker" style={{ fontSize: '11px', marginTop: '6px', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '4px' }}><Building2 size={10} /> {project.client_name}</div>}
+                                                            {progress && <div style={{ marginBottom: '8px' }}><div className="progress-bar" style={{ marginBottom: '4px' }}><div className="progress-fill" style={{ width: `${progress.percent}%` }}></div></div><span className="marker" style={{ fontSize: '10px' }}>{progress.done}/{progress.total} tasks ({progress.percent}%)</span></div>}
                                                             <div className="kanban-footer">
                                                                 <span className={`badge ${project.priority === 'high' ? 'danger' : project.priority === 'medium' ? 'warning' : 'success'}`}>{project.priority}</span>
-                                                                <div className="mini-avatar" style={{ background: getAvatarColor(project.project_manager_id), width: '24px', height: '24px', fontSize: '11px' }}>
-                                                                    {getInitials(project.project_manager_id)}
-                                                                </div>
+                                                                <div className="mini-avatar" style={{ background: getAvatarColor(project.project_manager_id), width: '24px', height: '24px', fontSize: '11px' }}>{getInitials(project.project_manager_id)}</div>
                                                             </div>
-                                                            {project.target_end_date && (
-                                                                <div className="marker" style={{ fontSize: '10px', marginTop: '8px', color: overdue ? 'var(--ubv-danger)' : soon ? 'var(--ubv-warning)' : undefined }}>
-                                                                    {overdue ? 'Overdue: ' : 'Due: '}
-                                                                    {new Date(project.target_end_date).toLocaleDateString('en-ZA', { day: 'numeric', month: 'short' })}
-                                                                </div>
-                                                            )}
+                                                            {project.target_end_date && <div className="marker" style={{ fontSize: '10px', marginTop: '8px', color: overdue ? 'var(--ubv-danger)' : soon ? 'var(--ubv-warning)' : undefined }}>{overdue ? 'Overdue: ' : 'Due: '}{new Date(project.target_end_date).toLocaleDateString('en-ZA', { day: 'numeric', month: 'short' })}</div>}
                                                         </div>
                                                     )}
                                                 </Draggable>
                                             );
                                         })}
                                         {provided.placeholder}
-                                        {(projectsByStatus[col.id] || []).length === 0 && !snapshot.isDraggingOver && (
-                                            <div className="marker" style={{ fontSize: '11px', textAlign: 'center', padding: '16px', opacity: 0.5 }}>
-                                                No projects
-                                            </div>
-                                        )}
+                                        {(projectsByStatus[col.id] || []).length === 0 && !snapshot.isDraggingOver && <div className="marker" style={{ fontSize: '11px', textAlign: 'center', padding: '16px', opacity: 0.5 }}>No projects</div>}
                                     </div>
                                 </div>
                             )}
@@ -577,81 +399,43 @@ export default function Projects() {
                         </div>
 
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', marginTop: '16px', maxHeight: '65vh', overflowY: 'auto' }}>
-                            <div className="form-group">
-                                <label>Project Name</label>
-                                <input type="text" className="form-input" value={editProject.name} onChange={e => setEditProject({ ...editProject, name: e.target.value })} disabled={!canEditProject(editProject)} />
-                            </div>
+                            <div className="form-group"><label>Project Name</label><input type="text" className="form-input" value={editProject.name} onChange={e => setEditProject({ ...editProject, name: e.target.value })} disabled={!canEditProject(editProject)} /></div>
 
                             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
-                                <div className="form-group">
-                                    <label>Client</label>
-                                    <input type="text" className="form-input" value={editProject.client_name} onChange={e => setEditProject({ ...editProject, client_name: e.target.value })} disabled={!canEditProject(editProject)} />
-                                </div>
-                                <div className="form-group">
-                                    <label>Project Manager</label>
-                                    <select className="form-input" value={editProject.project_manager_id} onChange={e => setEditProject({ ...editProject, project_manager_id: e.target.value })} disabled={!canEditProject(editProject)}>
-                                        {roster.map(u => <option key={u.id} value={u.id}>{u.name} ({u.role})</option>)}
-                                    </select>
-                                </div>
+                                <div className="form-group"><label>Client</label><input type="text" className="form-input" value={editProject.client_name} onChange={e => setEditProject({ ...editProject, client_name: e.target.value })} disabled={!canEditProject(editProject)} /></div>
+                                <div className="form-group"><label>Project Manager</label><select className="form-input" value={editProject.project_manager_id} onChange={e => setEditProject({ ...editProject, project_manager_id: e.target.value })} disabled={!canEditProject(editProject)}>{roster.map(u => <option key={u.id} value={u.id}>{u.name} ({u.role})</option>)}</select></div>
                             </div>
 
                             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '16px' }}>
-                                <div className="form-group">
-                                    <label>Status</label>
-                                    <select className="form-input" value={editProject.status} onChange={e => setEditProject({ ...editProject, status: e.target.value })} disabled={!canDragProject(editProject)}>
-                                        <option value="todo">To Do</option>
-                                        <option value="in_progress">In Progress</option>
-                                        <option value="review">Review</option>
-                                        <option value="done">Done</option>
-                                    </select>
-                                </div>
-                                <div className="form-group">
-                                    <label>Priority</label>
-                                    <select className="form-input" value={editProject.priority} onChange={e => setEditProject({ ...editProject, priority: e.target.value })} disabled={!canEditProject(editProject)}>
-                                        <option value="low">Low</option>
-                                        <option value="medium">Medium</option>
-                                        <option value="high">High</option>
-                                    </select>
-                                </div>
-                                <div className="form-group">
-                                    <label>Target End Date</label>
-                                    <input type="date" className="form-input" value={editProject.target_end_date ? editProject.target_end_date.slice(0, 10) : ''} onChange={e => setEditProject({ ...editProject, target_end_date: e.target.value || null })} disabled={!canEditProject(editProject)} />
-                                </div>
+                                <div className="form-group"><label>Status</label><select className="form-input" value={editProject.status} onChange={e => setEditProject({ ...editProject, status: e.target.value })} disabled={!canDragProject(editProject)}><option value="todo">To Do</option><option value="in_progress">In Progress</option><option value="review">Review</option><option value="done">Done</option></select></div>
+                                <div className="form-group"><label>Priority</label><select className="form-input" value={editProject.priority} onChange={e => setEditProject({ ...editProject, priority: e.target.value })} disabled={!canEditProject(editProject)}><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></div>
+                                <div className="form-group"><label>Target End Date</label><input type="date" className="form-input" value={editProject.target_end_date ? editProject.target_end_date.slice(0, 10) : ''} onChange={e => setEditProject({ ...editProject, target_end_date: e.target.value || null })} disabled={!canEditProject(editProject)} /></div>
                             </div>
 
-                            <div className="form-group">
-                                <label>Description</label>
-                                <textarea className="form-input" rows={2} value={editProject.description} onChange={e => setEditProject({ ...editProject, description: e.target.value })} disabled={!canEditProject(editProject)} />
-                            </div>
+                            <div className="form-group"><label>Description</label><textarea className="form-input" rows={2} value={editProject.description} onChange={e => setEditProject({ ...editProject, description: e.target.value })} disabled={!canEditProject(editProject)} /></div>
 
-                            {/* Linked Tasks Section */}
                             <div className="glass-panel" style={{ padding: '16px', background: 'rgba(128,128,128,0.05)' }}>
                                 <div className="flex-between" style={{ marginBottom: '12px' }}>
-                                    <div className="marker" style={{ fontSize: '11px', textTransform: 'uppercase', fontWeight: 600 }}>
-                                        Linked Tasks ({getLinkedTasks(editProject.id).length})
+                                    <div className="marker" style={{ fontSize: '11px', textTransform: 'uppercase', fontWeight: 600 }}>Linked Tasks ({getLinkedTasks(editProject.id).length})</div>
+                                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                                        {(() => { const progress = getProjectProgress(editProject.id); if (!progress) return null; return <span className="marker" style={{ fontSize: '11px' }}>{progress.done}/{progress.total} done</span>; })()}
+                                        <button className="outline-btn" onClick={() => { setSelectedProject(null); setEditProject(null); navigate('/tasks', { state: { filterProjectId: editProject.id } }); }} style={{ padding: '4px 10px', fontSize: '11px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                            <ExternalLink size={10} /> View All
+                                        </button>
                                     </div>
-                                    {(() => {
-                                        const progress = getProjectProgress(editProject.id);
-                                        if (!progress) return null;
-                                        return <span className="marker" style={{ fontSize: '11px' }}>{progress.done}/{progress.total} done</span>;
-                                    })()}
                                 </div>
 
                                 {getLinkedTasks(editProject.id).length === 0 ? (
-                                    <div className="marker" style={{ fontSize: '12px', textAlign: 'center', padding: '12px' }}>
-                                        No tasks linked to this project yet.
-                                    </div>
+                                    <div className="marker" style={{ fontSize: '12px', textAlign: 'center', padding: '12px' }}>No tasks linked to this project yet.</div>
                                 ) : (
                                     <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '12px' }}>
                                         {getLinkedTasks(editProject.id).map(task => {
                                             const Icon = task.status === 'done' ? CheckSquare : task.status === 'blocked' ? AlertTriangle : Clock;
                                             const iconColor = task.status === 'done' ? 'var(--ubv-success)' : task.status === 'blocked' ? 'var(--ubv-danger)' : 'var(--ubv-text-muted)';
                                             return (
-                                                <div key={task.id} className="glass-panel" style={{ padding: '8px 12px', background: 'rgba(0,0,0,0.15)', display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                                <div key={task.id} className="glass-panel" style={{ padding: '8px 12px', background: 'rgba(0,0,0,0.15)', display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }} onClick={() => { setSelectedProject(null); setEditProject(null); navigate('/tasks', { state: { openTaskId: task.id } }); }}>
                                                     <Icon size={12} color={iconColor} />
-                                                    <div style={{ flex: 1, fontSize: '12px', textDecoration: task.status === 'done' ? 'line-through' : 'none', opacity: task.status === 'done' ? 0.6 : 1 }}>
-                                                        {task.title}
-                                                    </div>
+                                                    <div style={{ flex: 1, fontSize: '12px', textDecoration: task.status === 'done' ? 'line-through' : 'none', opacity: task.status === 'done' ? 0.6 : 1 }}>{task.title}</div>
                                                     <span className="marker" style={{ fontSize: '10px' }}>{getUserName(task.assignee_id)}</span>
                                                     {getStatusBadge(task.status)}
                                                 </div>
@@ -660,50 +444,12 @@ export default function Projects() {
                                     </div>
                                 )}
 
-                                {/* Quick Add Task */}
                                 {canWrite && (
                                     <div style={{ borderTop: '1px solid var(--ubv-border)', paddingTop: '12px', display: 'grid', gridTemplateColumns: '2fr 1fr 1fr auto', gap: '8px', alignItems: 'end' }}>
-                                        <div className="form-group" style={{ marginBottom: 0 }}>
-                                            <label style={{ fontSize: '11px' }}>New Task</label>
-                                            <input
-                                                type="text"
-                                                className="form-input"
-                                                placeholder="Task title..."
-                                                value={quickTask.title}
-                                                onChange={e => setQuickTask({ ...quickTask, title: e.target.value })}
-                                                style={{ padding: '8px 12px', fontSize: '12px' }}
-                                            />
-                                        </div>
-                                        <div className="form-group" style={{ marginBottom: 0 }}>
-                                            <label style={{ fontSize: '11px' }}>Assignee</label>
-                                            <select
-                                                className="form-input"
-                                                value={quickTask.assignee_id}
-                                                onChange={e => setQuickTask({ ...quickTask, assignee_id: e.target.value })}
-                                                style={{ padding: '8px 12px', fontSize: '12px' }}
-                                            >
-                                                <option value="">Select...</option>
-                                                {roster.map(u => <option key={u.id} value={u.id}>{u.name}</option>)}
-                                            </select>
-                                        </div>
-                                        <div className="form-group" style={{ marginBottom: 0 }}>
-                                            <label style={{ fontSize: '11px' }}>Due</label>
-                                            <input
-                                                type="date"
-                                                className="form-input"
-                                                value={quickTask.due_date}
-                                                onChange={e => setQuickTask({ ...quickTask, due_date: e.target.value })}
-                                                style={{ padding: '8px 12px', fontSize: '12px' }}
-                                            />
-                                        </div>
-                                        <button
-                                            className="action-btn"
-                                            onClick={handleQuickAddTask}
-                                            disabled={addingTask}
-                                            style={{ padding: '8px 14px', fontSize: '12px', marginBottom: '16px' }}
-                                        >
-                                            {addingTask ? '...' : 'Add'}
-                                        </button>
+                                        <div className="form-group" style={{ marginBottom: 0 }}><label style={{ fontSize: '11px' }}>New Task</label><input type="text" className="form-input" placeholder="Task title..." value={quickTask.title} onChange={e => setQuickTask({ ...quickTask, title: e.target.value })} style={{ padding: '8px 12px', fontSize: '12px' }} /></div>
+                                        <div className="form-group" style={{ marginBottom: 0 }}><label style={{ fontSize: '11px' }}>Assignee</label><select className="form-input" value={quickTask.assignee_id} onChange={e => setQuickTask({ ...quickTask, assignee_id: e.target.value })} style={{ padding: '8px 12px', fontSize: '12px' }}><option value="">Select...</option>{roster.map(u => <option key={u.id} value={u.id}>{u.name}</option>)}</select></div>
+                                        <div className="form-group" style={{ marginBottom: 0 }}><label style={{ fontSize: '11px' }}>Due</label><input type="date" className="form-input" value={quickTask.due_date} onChange={e => setQuickTask({ ...quickTask, due_date: e.target.value })} style={{ padding: '8px 12px', fontSize: '12px' }} /></div>
+                                        <button className="action-btn" onClick={handleQuickAddTask} disabled={addingTask} style={{ padding: '8px 14px', fontSize: '12px', marginBottom: '16px' }}>{addingTask ? '...' : 'Add'}</button>
                                     </div>
                                 )}
                             </div>
@@ -713,22 +459,14 @@ export default function Projects() {
                             <div style={{ display: 'flex', gap: '8px' }}>
                                 {canEditProject(selectedProject) && (
                                     <>
-                                        <button className="outline-btn" onClick={handleArchiveToggle} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                            <Archive size={16} /> {selectedProject.archived ? 'Unarchive' : 'Archive'}
-                                        </button>
-                                        <button className="outline-btn" onClick={handleDelete} style={{ color: 'var(--ubv-danger)', borderColor: 'var(--ubv-danger)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                            <Trash2 size={16} /> Delete
-                                        </button>
+                                        <button className="outline-btn" onClick={handleArchiveToggle} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}><Archive size={16} /> {selectedProject.archived ? 'Unarchive' : 'Archive'}</button>
+                                        <button className="outline-btn" onClick={handleDelete} style={{ color: 'var(--ubv-danger)', borderColor: 'var(--ubv-danger)', display: 'flex', alignItems: 'center', gap: '6px' }}><Trash2 size={16} /> Delete</button>
                                     </>
                                 )}
                             </div>
                             <div style={{ display: 'flex', gap: '12px' }}>
                                 <button className="outline-btn" onClick={() => { setSelectedProject(null); setEditProject(null); }}>Close</button>
-                                {canEditProject(selectedProject) && (
-                                    <button className="action-btn" onClick={handleSaveEdit} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                        <Save size={16} /> Save Changes
-                                    </button>
-                                )}
+                                {canEditProject(selectedProject) && <button className="action-btn" onClick={handleSaveEdit} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}><Save size={16} /> Save Changes</button>}
                             </div>
                         </div>
                     </div>

@@ -499,3 +499,223 @@ User management will be moved from the CLI into the Company Settings UI.
 **Locked:** yes
 **Date:** 2026-11-30
 **Signed off by:** Shaunpetro (Approved)
+
+## DEC-061: Per-Feature API Budget Allocation and Graceful Degradation (final)
+
+**Decision:** UMS allocates the FileLu free-tier daily quota (1,000 calls/day, org-wide) across four buckets with per-bucket thresholds, spill rules, and a non-negotiable reserve:
+
+| Bucket | Allocation | Daily calls | Contents |
+| :--- | :--- | :--- | :--- |
+| Active | 45% | 450 | Tasks, Projects, Calendar, Dashboard, storage usage poll, IT alerts poll, file operations for those pipelines |
+| Tenders | 20% | 200 | Tenders pipeline + tender file uploads/downloads |
+| Invoicing | 20% | 200 | Invoicing pipeline + invoice file uploads/downloads + Resend API calls (tracked in parallel counter, see DOC-042) |
+| Reserve | 15% | 150 | Write-flush overflow, emergency user override, merge-recovery |
+
+**Per-bucket thresholds and behavior:**
+
+| Level | Polls | User reads | User refresh | Writes |
+| :--- | :--- | :--- | :--- | :--- |
+| 0-70% | Normal | Cloud | Cloud | Own bucket |
+| 70-85% | Slowed (2h) | Cloud | Cloud | Own bucket |
+| 85-95% | Paused | Cloud | Cloud | Own bucket, then spill |
+| 95-100% | Off | Local only | Reserve only | Spill (capped) |
+| 100%+ | Off | Local only | Blocked | Queue for tomorrow |
+
+**Spill rules:**
+- A bucket may spill into Reserve only when its own allocation is fully exhausted.
+- A single bucket may consume at most **40% of Reserve (60 calls)** per day before its writes are queued for tomorrow.
+- Reserve never allocates to polls, background reads, or any non-user-initiated action.
+- When Reserve is exhausted, all new writes queue to `pending_json_writes` (persisted) and flush at 23:55 if capacity recovers, or at 00:00 next day.
+
+**Priority order within any bucket:** background polls → optional polls (storage, IT alerts) → user refresh → user navigation reads → writes. Writes are the last thing cut.
+
+**Auto-flush at 23:55 SAST:** Any queued writes flush using whatever reserve remains, ensuring the queue does not carry across the day boundary.
+
+**Prerequisites (verified from code audit 2026-12-08 — must ship before DEC-061 activates):**
+
+1. **P1 fix — dirty flag persistence.** `write_tasks`/`write_projects`/`write_calendar` must write a `{pipeline}.dirty` flag file. `flush_pending_json` clears on success. Startup reads flag and re-queues. Poller MUST skip overwrite when dirty flag is present (currently silently overwrites — see DOC-046). ~60 LOC Rust.
+2. **P3 fix — single-instance.** Add `tauri-plugin-single-instance`. Two windows currently share the same local files with independent state → corruption and double-spend.
+3. **Budget counter persistence.** `api_budget.json` on disk, loaded on startup, reset at 00:00 SAST when `date != today`. Process-memory Atomic counters alone would allow restart bypass.
+
+**Pre-optimization requirements (ship first or together — reduce baseline before adding guard):**
+
+- **O1 — ETag instead of last_modified for `.meta`.** `put_object` response includes `e_tag`; use it instead of doing a redundant HEAD afterward. Saves ~3 calls per flush cycle (~30-50 calls/user/day).
+- **O2 — IT alerts poll consolidation.** Fold into the pipeline poller (or into the consolidated manifest per DEC-062). Removes 64 calls/day org-wide. Also fix hardcoded `"VSC Mining/"` prefix (org-scoping bug).
+- **O3 — Storage usage cache.** Serve from `%APPDATA%/.../storage_usage.json` (TTL 4h). Never poll if cache fresh. Never poll from background.
+
+**Allocation tuning:** Percentages are subject to revision at any stage boundary. Adding a new pipeline requires either a new bucket (funded from Reserve) or explicit reassignment within Active. Adding a new pipeline without DEC amendment is prohibited.
+
+**User visibility:** Only status indicators are shown — "Reduced sync" (amber dot at >85% anywhere), "Offline until midnight — N changes queued" (at 100%+), "Synced Xm ago" (always). No raw budget numbers. No per-bucket display.
+
+**Reason:** The FileLu free tier allows 1,000 calls/day org-wide. Current code (audit 2026-12-08) already uses an estimated 500-800 calls/day with 8 users on tasks/projects/calendar only — 50-80% of ceiling before any real work. Tenders and Invoicing are planned to be "brutally used" when used, requiring guaranteed allocation. Per-feature buckets prevent cross-feature starvation. The 15% Reserve gives users a real safety margin for the "keep connected" requirement. Hard-stop-at-100% is safe ONLY after the dirty-flag (P1) and single-instance (P3) prerequisites ship, because without them, "queue locally and stop" leads to silent overwrites by concurrent poller activity.
+
+**Locked:** yes
+**Date:** 2026-12-08
+**Signed off by:** Shaunpetro (pending)
+**Related DECs:** Supersedes DEC-047 (polling intervals only). Builds on DEC-050 (rate limit mitigation). Requires DEC-062 (manifest), DEC-065 (merge-on-write).
+
+## DEC-061a: Dirty Flag and Restart-Safe Write Queue
+
+**Decision:** All pipeline write commands (`write_tasks`, `write_projects`, `write_calendar`, and future pipelines) must implement the following pattern:
+
+1. On write:
+   - Write local JSON file
+   - Write `{pipeline}.dirty` marker file containing `{ "queued_at": "<ISO8601>" }`
+   - Insert into `pending_json_writes` (in memory)
+2. On flush success:
+   - Delete `{pipeline}.dirty` marker
+3. On startup:
+   - For each pipeline, if `{pipeline}.dirty` exists, re-populate `pending_json_writes` from local file
+4. Poller overwrite rule:
+   - Before overwriting local cache with remote, check for `{pipeline}.dirty`
+   - If dirty flag present: do NOT overwrite. Log "skipped poll update: local unsynced changes pending". Trigger merge per DEC-065 on next flush.
+   - If not dirty: current behavior (overwrite).
+5. Same pattern for `pending_uploads`: `uploads.dirty` marker if any files pending.
+
+**Reason:** Current in-memory queue is lost on app close. Local JSON persists but has no "unsynced" marker. Result: any remote change (from a teammate) causes the poller to silently overwrite the local unsynced edit on next open — user's work vanishes with no warning. This is a data-loss bug that exists in v0.3.0 today. The dirty flag closes it without requiring a full merge implementation.
+
+**Locked:** yes
+**Date:** 2026-12-08
+**Signed off by:** Shaunpetro (pending)
+**Blocks:** DEC-061 activation (hard-stop not safe without this)
+
+---
+
+## DEC-059: Live Pipeline Pattern (retroactive)
+
+**Decision:** All business data pipelines follow a uniform architecture:
+1. Single JSON document per pipeline at `ums/orgs/{org-id}/shared/{pipeline}/{name}.json`
+2. Paired `.meta` sidecar (now stores ETag)
+3. Local-first reads: `read_{pipeline}` serves local cache unless `forceRefresh` explicit
+4. Batched writes: mutations queue to `pending_json_writes`, flushed every 60s
+5. Hourly poll: HEAD on remote, compare ETag against `.meta`, GET pipeline JSON only if differs
+6. `pipeline-updated` Tauri event emitted on remote change
+7. Empty-template caching on `NoSuchKey`
+
+**Reason:** Uniformity means new pipelines cost less to build, share the same budget characteristics, and inherit the same reliability guarantees. Retroactively added per DOC-032.
+
+**Locked:** yes
+**Date:** 2026-12-08 (retroactive to Stage 06)
+**Signed off by:** Shaunpetro (retroactive — approved 2026-12-08)
+
+---
+
+## DEC-061: Per-Feature API Budget Allocation and Graceful Degradation
+
+**Decision:** UMS allocates FileLu free-tier daily quota (1,000 calls/day, org-wide) across four buckets:
+
+| Bucket | Allocation | Contents |
+| :--- | :--- | :--- |
+| Active | 45% (450) | Tasks, Projects, Calendar, Dashboard, storage usage, IT alerts, file ops for those pipelines |
+| Tenders | 20% (200) | Tenders pipeline + file ops |
+| Invoicing | 20% (200) | Invoicing pipeline + file ops (Resend tracked separately, DOC-042) |
+| Reserve | 15% (150) | Write-flush overflow, emergency override, merge-recovery |
+
+**Per-bucket levels:** Normal (<70%), Slowed (70-85%), Paused (85-95%), LocalOnly (95-100%), Blocked (100%+).
+
+**Behavior by level:**
+- Polls: Normal→1h, Slowed→2h, Paused/LocalOnly/Blocked→suppressed
+- User reads: allowed until LocalOnly, then serve from local cache with toast
+- User refresh: allowed until Blocked, then shows lock indicator
+- Writes: allowed until own bucket Blocked, then spill to Reserve (capped at 40% of Reserve = 60 calls), then queue for tomorrow
+
+**Priority within bucket:** polls → optional polls → user refresh → user reads → writes.
+
+**Reserve is never allocated to polls.**
+
+**Auto-flush at 23:55:** queued writes flush using remaining Reserve.
+
+**User visibility:** status indicators only ("Reduced sync" amber dot at >85% anywhere; "Offline until midnight — N changes queued" at 100%+; "Synced Xm ago" always). No raw numbers.
+
+**Persistence:** `api_budget.json` in app config dir, loaded on startup, reset at date change.
+
+**Reason:** Current architecture uses an estimated 400-500 calls/day with 8 users on tasks/projects/calendar only. Tenders/Invoicing planned for brutal-but-sporadic use. Per-feature buckets prevent cross-feature starvation and guarantee headroom for the "keep users connected" requirement.
+
+**Locked:** yes
+**Date:** 2026-12-08
+**Signed off by:** Shaunpetro (approved 2026-12-08)
+**Related:** Supersedes DEC-047. Builds on DEC-050. Requires DEC-061a, DEC-062 (deferred to 09c), DEC-065.
+
+---
+
+## DEC-061a: Dirty Flag and Restart-Safe Write Queue
+
+**Decision:** All pipeline write commands implement:
+1. On write: write local JSON + `{pipeline}.dirty` marker file + insert into `pending_json_writes`
+2. On flush success: delete dirty marker
+3. On startup: for each dirty pipeline, re-populate queue from local file
+4. Poller overwrite rule: if dirty flag present, skip overwrite entirely (log "skipped poll update: local unsynced changes pending")
+5. Same pattern for `pending_uploads`
+
+**Reason:** Current in-memory queue is lost on restart. Local JSON persists but has no unsynced marker. Result: any remote change (from teammate) causes the poller to silently overwrite local unsynced edits on next open. Data-loss bug in v0.3.0.
+
+**Locked:** yes
+**Date:** 2026-12-08
+**Signed off by:** Shaunpetro (approved 2026-12-08)
+**Blocks:** DEC-061 activation (implements the safe-stop prerequisite)
+
+---
+
+## DEC-062: Consolidated Poll Manifest (DEFERRED to 09c)
+
+**Status:** Deferred to Stage 09c. Current implementation uses per-pipeline `.meta` files (now storing ETag). Consolidation into a single `{org}/.meta` JSON will eliminate 2 of 3 HEADs per hour (saving ~128 calls/day org-wide). To be implemented after 09b stability is verified.
+
+**Locked:** yes (design), not yet implemented
+**Date:** 2026-12-08
+**Signed off by:** Shaunpetro (approved 2026-12-08)
+
+---
+
+## DEC-063: Local-First UI Reads with TTL Cache
+
+**Decision:**
+1. `read_*` commands default to `forceRefresh: false`. `true` only permitted from user-triggered refresh handlers.
+2. Dashboard uses `list_local_files` (DEC-050 pattern). "Recent Uploads" may be up to 1 hour stale.
+3. Global search queries local index only. No per-query S3 calls.
+4. Hover previews and secondary metadata use local cache only.
+5. `open_file_natively` follows DEC-051.
+6. `get_storage_usage` served from `%APPDATA%/.../storage_usage.json` with 4-hour TTL.
+
+**Reason:** Every cloud call avoided is a call freed for real work. Combined with DEC-061/062, brings passive budget down from ~40 to ~10 calls/user/day.
+
+**Locked:** yes
+**Date:** 2026-12-08
+**Signed off by:** Shaunpetro (approved 2026-12-08)
+
+---
+
+## DEC-064: No New Polling Timers
+
+**Decision:** No feature may introduce a new timer that calls FileLu S3 independently of the hourly poller. New features that need remote-change awareness must extend the `.meta` manifest with their own `ts` field, emit `pipeline-updated`, and have frontend listeners refetch from local cache.
+
+Examples:
+- Notifications: derived from `pipeline-updated` events
+- Comments/attachments: piggyback on tasks pipeline poll
+- Real-time presence: deferred to Phase 2
+
+Violation requires Pre-Change Discussion (rule 15) and supersedes this DEC.
+
+**Reason:** Prevents forgotten background timers from consuming budget.
+
+**Locked:** yes
+**Date:** 2026-12-08
+**Signed off by:** Shaunpetro (approved 2026-12-08)
+
+---
+
+## DEC-065: Merge-on-Write Conflict Resolution
+
+**Decision:** Before flushing `pending_json_writes` to S3, the flusher MUST:
+1. GET latest remote version
+2. If remote `last_modified > local_last_synced_at`, merge records by `id`, using per-record `updated_at` to resolve: highest `updated_at` wins for the record
+3. Emit merge toast for any record where both sides had changed
+4. PUT merged document
+5. Update local cache + `.meta`
+
+**Cost:** +1 GET per flush (~80 calls/day org-wide) but preserves all edits. Offset by DEC-061/063 savings.
+
+**Reason:** Last-write-wins silently loses one user's work. Per-record files would solve it but multiply GET/LIST counts. Merge-on-write costs 1 GET and preserves everything.
+
+**Locked:** yes
+**Date:** 2026-12-08
+**Signed off by:** Shaunpetro (approved 2026-12-08)
