@@ -122,7 +122,6 @@ export default function Projects() {
         return () => { unlisten.then(f => f()); };
     }, [orgId]);
 
-    // Handle pending open from navigation
     useEffect(() => {
         if (!pendingOpenRef.current || loading || projects.length === 0) return;
         const id = pendingOpenRef.current;
@@ -155,6 +154,17 @@ export default function Projects() {
     const canEditProject = (project: Project) => project.created_by === user.id || ['super_admin', 'devops_admin', 'pm'].includes(user.role);
     const canDragProject = (_project: Project) => canWrite;
 
+    // Unsaved-edit guard helper
+    const hasUnsavedEdits = () => {
+        if (!selectedProject || !editProject) return false;
+        return JSON.stringify(selectedProject) !== JSON.stringify(editProject);
+    };
+
+    const confirmDiscardIfDirty = (): boolean => {
+        if (!hasUnsavedEdits()) return true;
+        return window.confirm('You have unsaved changes to this project. Discard them?');
+    };
+
     const handleCreateProject = async () => {
         if (!newProject.name) { toast('Project name is required', 'error'); return; }
         if (!newProject.project_manager_id) { toast('Project manager is required', 'error'); return; }
@@ -181,13 +191,29 @@ export default function Projects() {
         toast('Project updated', 'success');
     };
 
+    // Bug fix: clean up orphaned project_id on linked tasks
     const handleDelete = async () => {
         if (!selectedProject || !canEditProject(selectedProject)) return;
-        if (!window.confirm('Delete this project permanently? Tasks linked to it will not be deleted.')) return;
+        const linkedTaskCount = tasks.filter(t => t.project_id === selectedProject.id).length;
+        const confirmMsg = linkedTaskCount > 0
+            ? `Delete "${selectedProject.name}" permanently?\n\n${linkedTaskCount} linked task(s) will be unlinked (not deleted).`
+            : `Delete "${selectedProject.name}" permanently?`;
+        if (!window.confirm(confirmMsg)) return;
+
+        if (linkedTaskCount > 0) {
+            const now = new Date().toISOString();
+            const updatedTasks = tasks.map(t =>
+                t.project_id === selectedProject.id
+                    ? { ...t, project_id: null, updated_at: now }
+                    : t
+            );
+            await saveTasks(updatedTasks);
+        }
+
         await saveProjects(projects.filter(p => p.id !== selectedProject.id));
         setSelectedProject(null);
         setEditProject(null);
-        toast('Project deleted', 'success');
+        toast(`Project deleted${linkedTaskCount > 0 ? `, ${linkedTaskCount} task(s) unlinked` : ''}`, 'success');
     };
 
     const handleArchiveToggle = async () => {
@@ -391,11 +417,11 @@ export default function Projects() {
             </DragDropContext>
 
             {selectedProject && editProject && (
-                <div className="modal-overlay open" onClick={() => { setSelectedProject(null); setEditProject(null); }} style={{ zIndex: 99999 }}>
+                <div className="modal-overlay open" onClick={() => { if (confirmDiscardIfDirty()) { setSelectedProject(null); setEditProject(null); } }} style={{ zIndex: 99999 }}>
                     <div className="modal-content glass-panel" onClick={e => e.stopPropagation()} style={{ maxWidth: '800px', width: '90vw' }}>
                         <div className="modal-header">
                             <h2 className="modal-title">Project Details</h2>
-                            <button className="modal-close" onClick={() => { setSelectedProject(null); setEditProject(null); }}><X size={20} /></button>
+                            <button className="modal-close" onClick={() => { if (confirmDiscardIfDirty()) { setSelectedProject(null); setEditProject(null); } }}><X size={20} /></button>
                         </div>
 
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', marginTop: '16px', maxHeight: '65vh', overflowY: 'auto' }}>
@@ -419,7 +445,11 @@ export default function Projects() {
                                     <div className="marker" style={{ fontSize: '11px', textTransform: 'uppercase', fontWeight: 600 }}>Linked Tasks ({getLinkedTasks(editProject.id).length})</div>
                                     <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
                                         {(() => { const progress = getProjectProgress(editProject.id); if (!progress) return null; return <span className="marker" style={{ fontSize: '11px' }}>{progress.done}/{progress.total} done</span>; })()}
-                                        <button className="outline-btn" onClick={() => { setSelectedProject(null); setEditProject(null); navigate('/tasks', { state: { filterProjectId: editProject.id } }); }} style={{ padding: '4px 10px', fontSize: '11px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                        <button className="outline-btn" onClick={() => {
+                                            if (!confirmDiscardIfDirty()) return;
+                                            setSelectedProject(null); setEditProject(null);
+                                            navigate('/tasks', { state: { filterProjectId: editProject.id } });
+                                        }} style={{ padding: '4px 10px', fontSize: '11px', display: 'flex', alignItems: 'center', gap: '4px' }}>
                                             <ExternalLink size={10} /> View All
                                         </button>
                                     </div>
@@ -433,7 +463,11 @@ export default function Projects() {
                                             const Icon = task.status === 'done' ? CheckSquare : task.status === 'blocked' ? AlertTriangle : Clock;
                                             const iconColor = task.status === 'done' ? 'var(--ubv-success)' : task.status === 'blocked' ? 'var(--ubv-danger)' : 'var(--ubv-text-muted)';
                                             return (
-                                                <div key={task.id} className="glass-panel" style={{ padding: '8px 12px', background: 'rgba(0,0,0,0.15)', display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }} onClick={() => { setSelectedProject(null); setEditProject(null); navigate('/tasks', { state: { openTaskId: task.id } }); }}>
+                                                <div key={task.id} className="glass-panel" style={{ padding: '8px 12px', background: 'rgba(0,0,0,0.15)', display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }} onClick={() => {
+                                                    if (!confirmDiscardIfDirty()) return;
+                                                    setSelectedProject(null); setEditProject(null);
+                                                    navigate('/tasks', { state: { openTaskId: task.id } });
+                                                }}>
                                                     <Icon size={12} color={iconColor} />
                                                     <div style={{ flex: 1, fontSize: '12px', textDecoration: task.status === 'done' ? 'line-through' : 'none', opacity: task.status === 'done' ? 0.6 : 1 }}>{task.title}</div>
                                                     <span className="marker" style={{ fontSize: '10px' }}>{getUserName(task.assignee_id)}</span>
@@ -465,7 +499,7 @@ export default function Projects() {
                                 )}
                             </div>
                             <div style={{ display: 'flex', gap: '12px' }}>
-                                <button className="outline-btn" onClick={() => { setSelectedProject(null); setEditProject(null); }}>Close</button>
+                                <button className="outline-btn" onClick={() => { if (confirmDiscardIfDirty()) { setSelectedProject(null); setEditProject(null); } }}>Close</button>
                                 {canEditProject(selectedProject) && <button className="action-btn" onClick={handleSaveEdit} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}><Save size={16} /> Save Changes</button>}
                             </div>
                         </div>

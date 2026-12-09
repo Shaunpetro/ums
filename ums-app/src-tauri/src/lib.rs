@@ -1,6 +1,8 @@
 // Path: ums-app/src-tauri/src/lib.rs
 // Purpose: Tauri backend with budget-guarded batch sync, dirty-flag persistence,
 // single-instance enforcement, merge-on-write conflict resolution, and live pipelines.
+// Reliability v1 behavior is toggled via UMS_RELIABILITY_V1 env var (default: enabled).
+// Set UMS_RELIABILITY_V1=off in .env to roll back to 0.3.0 behavior at runtime.
 
 mod rbac;
 
@@ -200,6 +202,34 @@ fn check_download_allowed(state: &State<'_, AppState>) -> Result<(), String> {
         SyncMode::Active => Ok(()),
         SyncMode::UploadOnly => Err("Account suspended. Downloads disabled.".to_string()),
         SyncMode::Disabled => Err("Device revoked. All sync disabled.".to_string()),
+    }
+}
+
+// --- RELIABILITY V1 TOGGLE (env: UMS_RELIABILITY_V1) ---
+// Set UMS_RELIABILITY_V1=off in .env to roll back to 0.3.0 behavior at runtime.
+// Default (unset) = enabled = fixed behavior.
+// Only behavior changes are toggled. Budget charging (safety) is always on.
+
+fn reliability_v1_enabled() -> bool {
+    match std::env::var("UMS_RELIABILITY_V1") {
+        Ok(v) => {
+            let v = v.trim().to_lowercase();
+            v != "off" && v != "0" && v != "false" && v != "no"
+        }
+        Err(_) => true,
+    }
+}
+
+fn build_http_client() -> reqwest::Client {
+    if reliability_v1_enabled() {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    } else {
+        // v0: no timeout (original behavior — can hang indefinitely on slow/down Autentico)
+        reqwest::Client::new()
     }
 }
 
@@ -535,36 +565,94 @@ fn start_watcher(app: tauri::AppHandle, state: State<'_, AppState>, path_str: St
     Ok(())
 }
 
-async fn upload_local_file(app: tauri::AppHandle, local_file_path: String, s3_key: String) -> Result<(), String> {
+async fn upload_local_file(
+    app: tauri::AppHandle,
+    state: &AppState,
+    local_file_path: String,
+    s3_key: String,
+) -> Result<(), String> {
+    // Budget: writes charge Active, spill to Reserve if exhausted (always on — safety)
+    let charged = reserve_write_budget(&app, state, ApiBucket::Active, 1)?;
+
     let result = async {
         let (client, bucket) = get_s3_client().await?;
-        let body = ByteStream::from_path(&local_file_path).await.map_err(|e| format!("Open error: {}", e))?;
-        client.put_object().bucket(bucket).key(&s3_key).body(body).content_type("application/octet-stream").send().await.map_err(format_s3_error)?;
+        let body = ByteStream::from_path(&local_file_path)
+            .await
+            .map_err(|e| format!("Could not open file for upload: {}", e))?;
+        client
+            .put_object()
+            .bucket(bucket)
+            .key(&s3_key)
+            .body(body)
+            .content_type("application/octet-stream")
+            .send()
+            .await
+            .map_err(format_s3_error)?;
         Ok::<(), String>(())
-    }.await;
+    }
+    .await;
+
     match result {
-        Ok(_) => { log(&format!("Upload complete: {}", s3_key)); let _ = app.emit("upload-success", s3_key); Ok(()) }
-        Err(e) => { log(&format!("Upload error: {}", e)); let _ = app.emit("upload-error", e.clone()); Err(e) }
+        Ok(_) => {
+            log(&format!("Upload complete: {} (charged {:?})", s3_key, charged));
+            let _ = app.emit("upload-success", s3_key);
+            Ok(())
+        }
+        Err(e) => {
+            log(&format!("Upload error: {}", e));
+            let _ = app.emit("upload-error", e.clone());
+            Err(e)
+        }
     }
 }
 
-async fn perform_initial_sync(app: tauri::AppHandle, local_path: String, target_prefix: String) -> Result<(), String> {
+async fn perform_initial_sync(
+    app: tauri::AppHandle,
+    local_path: String,
+    target_prefix: String,
+) -> Result<(), String> {
     log(&format!("Starting initial directory sync for {}", target_prefix));
     let base_path = PathBuf::from(&local_path);
+    let v1 = reliability_v1_enabled();
+    let mut uploaded = 0u32;
+    let mut skipped = 0u32;
+
     for entry in WalkDir::new(&base_path).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if name.starts_with("~$") || name.ends_with(".tmp") || name == ".DS_Store" { continue; }
+            if name.starts_with("~$") || name.ends_with(".tmp") || name == ".DS_Store" {
+                continue;
+            }
         }
+
+        // v1: abort early if Active is Paused or worse (prevents 200-file burst on exhausted budget)
+        if v1 {
+            let state = app.state::<AppState>();
+            let tracker = state.budget.lock().unwrap();
+            let level = tracker.active_level();
+            if matches!(level, BudgetLevel::Paused | BudgetLevel::LocalOnly | BudgetLevel::Blocked) {
+                log(&format!(
+                    "Initial sync paused at {:?}: {} uploaded, {} remaining (will resume on next login or after midnight)",
+                    level, uploaded, skipped
+                ));
+                return Ok(());
+            }
+        }
+
         if let Ok(rel_path) = path.strip_prefix(&base_path) {
             let rel_str = rel_path.to_string_lossy().replace("\\", "/");
             let full_s3_key = format!("{}{}", target_prefix, rel_str);
             if path.is_file() {
-                let _ = upload_local_file(app.clone(), path.to_string_lossy().to_string(), full_s3_key).await;
+                let state = app.state::<AppState>();
+                if upload_local_file(app.clone(), &state, path.to_string_lossy().to_string(), full_s3_key).await.is_ok() {
+                    uploaded += 1;
+                } else {
+                    skipped += 1;
+                }
             }
         }
     }
-    log("Initial sync finished.");
+    log(&format!("Initial sync finished: {} uploaded, {} skipped", uploaded, skipped));
     Ok(())
 }
 
@@ -601,17 +689,23 @@ fn requeue_dirty_pipelines(app: &tauri::AppHandle, state: &AppState, org_id: &st
     let mut queued = 0u32;
     for (file_name, s3_path) in pipelines {
         if !is_dirty(app, org_id, file_name) { continue; }
+        let key = format!("{}/shared/{}", org_id, s3_path);
+
+        {
+            let queue = state.pending_json_writes.lock().unwrap();
+            if queue.contains_key(&key) { continue; }
+        }
+
         let local_path = get_shared_json_path(app, org_id, file_name);
         if let Ok(json) = std::fs::read_to_string(&local_path) {
             if json.is_empty() { continue; }
-            let key = format!("{}/shared/{}", org_id, s3_path);
             state.pending_json_writes.lock().unwrap().insert(key, json);
             queued += 1;
             log(&format!("Re-queued dirty pipeline: {}", file_name));
         }
     }
     if queued > 0 {
-        log(&format!("Re-queued {} dirty pipeline(s) from previous session", queued));
+        log(&format!("Re-queued {} dirty pipeline(s)", queued));
     }
 }
 
@@ -777,20 +871,109 @@ async fn flush_pending_json(app: tauri::AppHandle, state: State<'_, AppState>) {
     }
 }
 
+/// Unified upload queue flusher. Toggled by UMS_RELIABILITY_V1.
+/// v1 (default): snapshot → upload → remove-on-success. Failures stay queued.
+/// v0 (rollback): drain → upload. Failures are dropped (original 0.3.0 behavior).
+async fn flush_upload_queue(app: &tauri::AppHandle, state: &AppState, force: bool) {
+    let v1 = reliability_v1_enabled();
+
+    if v1 {
+        let to_attempt: Vec<(String, PathBuf)> = {
+            let guard = state.pending_uploads.lock().unwrap();
+            guard
+                .iter()
+                .filter(|(_, (_, t))| force || t.elapsed() >= Duration::from_secs(3600))
+                .map(|(k, (p, _))| (k.clone(), p.clone()))
+                .collect()
+        };
+
+        if to_attempt.is_empty() {
+            return;
+        }
+
+        let _ = app.emit(
+            "sync-status",
+            serde_json::json!({ "status": "flushing", "message": format!("Syncing {} files...", to_attempt.len()) }),
+        );
+
+        let mut success = 0u32;
+        let mut fail = 0u32;
+        for (key, path) in to_attempt {
+            match upload_local_file(
+                app.clone(),
+                state,
+                path.to_string_lossy().to_string(),
+                key.clone(),
+            )
+            .await
+            {
+                Ok(_) => {
+                    state.pending_uploads.lock().unwrap().remove(&key);
+                    success += 1;
+                }
+                Err(_) => {
+                    // Stays in queue — retries next cycle
+                    fail += 1;
+                }
+            }
+        }
+        if success > 0 {
+            let _ = app.emit(
+                "sync-status",
+                serde_json::json!({ "status": "success", "message": format!("Synced {} files.", success) }),
+            );
+        }
+        if fail > 0 {
+            log(&format!("Upload queue: {} succeeded, {} deferred for retry", success, fail));
+        }
+    } else {
+        // v0: original drain-all behavior — failures silently dropped
+        let files: Vec<(String, PathBuf)> = {
+            let mut guard = state.pending_uploads.lock().unwrap();
+            if force {
+                guard.drain().map(|(k, (p, _))| (k, p)).collect()
+            } else {
+                let now = Instant::now();
+                let ready: Vec<String> = guard
+                    .iter()
+                    .filter(|(_, (_, t))| now.duration_since(*t) >= Duration::from_secs(3600))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let mut result = Vec::new();
+                for k in ready {
+                    if let Some((p, _)) = guard.remove(&k) {
+                        result.push((k, p));
+                    }
+                }
+                result
+            }
+        };
+        if files.is_empty() {
+            return;
+        }
+        let _ = app.emit(
+            "sync-status",
+            serde_json::json!({ "status": "flushing", "message": format!("Syncing {} files...", files.len()) }),
+        );
+        for (key, path) in files {
+            let _ = upload_local_file(
+                app.clone(),
+                state,
+                path.to_string_lossy().to_string(),
+                key,
+            )
+            .await;
+        }
+        let _ = app.emit(
+            "sync-status",
+            serde_json::json!({ "status": "success", "message": "Background sync complete." }),
+        );
+    }
+}
+
 #[tauri::command]
 async fn flush_pending_uploads(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let files_to_upload: Vec<(String, PathBuf)> = {
-        let mut guard = state.pending_uploads.lock().unwrap();
-        guard.drain().map(|(k, (p, _))| (k, p)).collect()
-    };
-    let count = files_to_upload.len();
-    if count > 0 {
-        let _ = app.emit("sync-status", serde_json::json!({ "status": "flushing", "message": format!("Syncing {} files to cloud...", count) }));
-        for (rel_key, path) in files_to_upload {
-            let _ = upload_local_file(app.clone(), path.to_string_lossy().to_string(), rel_key).await;
-        }
-        let _ = app.emit("sync-status", serde_json::json!({ "status": "success", "message": "Background sync complete." }));
-    }
+    flush_upload_queue(&app, &state, true).await;
     flush_pending_json(app.clone(), state).await;
     Ok(())
 }
@@ -994,6 +1177,14 @@ async fn send_it_alert(app: tauri::AppHandle, state: State<'_, AppState>, user_n
 }
 
 async fn poll_it_alerts_once(app: &tauri::AppHandle, org_id: &str) {
+    // Budget gate: skip if Active is Paused or worse
+    {
+        let state = app.state::<AppState>();
+        if reserve_poll_budget(app, &state, ApiBucket::Active).is_err() {
+            log("IT alerts poll skipped (budget)");
+            return;
+        }
+    }
     let (client, bucket) = match get_s3_client().await {
         Ok(c) => c,
         Err(_) => return,
@@ -1142,12 +1333,13 @@ async fn get_share_url(state: State<'_, AppState>, key: String) -> Result<String
 }
 
 #[tauri::command]
-async fn upload_file(app: tauri::AppHandle, _state: State<'_, AppState>, file_path: String, current_prefix: String) -> Result<(), String> {
+async fn upload_file(app: tauri::AppHandle, state: State<'_, AppState>, file_path: String, current_prefix: String) -> Result<(), String> {
     let safe_prefix = sanitize_prefix(&current_prefix);
     let file_name = Path::new(&file_path).file_name().and_then(|n| n.to_str()).ok_or("Invalid file name")?.to_string();
     let key = format!("{}{}", safe_prefix, file_name);
-    tauri::async_runtime::spawn(async move { let _ = upload_local_file(app, file_path, key).await; });
-    Ok(())
+    // Synchronous upload with budget check + error propagation (v1)
+    // Note: caller blocks until complete. Frontend should show progress indicator.
+    upload_local_file(app, &state, file_path, key).await
 }
 
 #[tauri::command]
@@ -1166,7 +1358,8 @@ async fn download_file(app: tauri::AppHandle, state: State<'_, AppState>, key: S
 
 // --- COMPANY PROFILE & COMPLIANCE ---
 #[tauri::command]
-async fn get_company_profile(org_id: String) -> Result<String, String> {
+async fn get_company_profile(state: State<'_, AppState>, org_id: String) -> Result<String, String> {
+    check_read_allowed(&state, ApiBucket::Active)?;
     let (client, bucket) = get_s3_client().await?;
     let key = format!("{}/company_profile.json", org_id);
     match client.get_object().bucket(&bucket).key(&key).send().await {
@@ -1179,7 +1372,13 @@ async fn get_company_profile(org_id: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn save_company_profile(org_id: String, profile_json: String) -> Result<(), String> {
+async fn save_company_profile(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    org_id: String,
+    profile_json: String,
+) -> Result<(), String> {
+    let _ = reserve_write_budget(&app, &state, ApiBucket::Active, 1)?;
     let (client, bucket) = get_s3_client().await?;
     let key = format!("{}/company_profile.json", org_id);
     let body = ByteStream::from(profile_json.into_bytes());
@@ -1197,7 +1396,8 @@ struct ComplianceAlert {
 }
 
 #[tauri::command]
-async fn check_compliance_alerts(org_id: String) -> Result<Vec<ComplianceAlert>, String> {
+async fn check_compliance_alerts(state: State<'_, AppState>, org_id: String) -> Result<Vec<ComplianceAlert>, String> {
+    check_read_allowed(&state, ApiBucket::Active)?;
     let (client, bucket) = get_s3_client().await?;
     let key = format!("{}/company_profile.json", org_id);
     let resp = match client.get_object().bucket(&bucket).key(&key).send().await {
@@ -1250,10 +1450,20 @@ async fn check_compliance_alerts(org_id: String) -> Result<Vec<ComplianceAlert>,
 }
 
 #[tauri::command]
-async fn upload_compliance_doc(org_id: String, doc_id: String, local_path: String, filename: String) -> Result<String, String> {
+async fn upload_compliance_doc(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    org_id: String,
+    doc_id: String,
+    local_path: String,
+    filename: String,
+) -> Result<String, String> {
+    let _ = reserve_write_budget(&app, &state, ApiBucket::Active, 1)?;
     let (client, bucket) = get_s3_client().await?;
     let key = format!("{}/shared/compliance/{}-{}", org_id, doc_id, filename);
-    let body = ByteStream::from_path(&local_path).await.map_err(|e| e.to_string())?;
+    let body = ByteStream::from_path(&local_path)
+        .await
+        .map_err(|e| format!("Could not open '{}' for upload. It may have been moved or renamed. ({})", filename, e))?;
     client.put_object().bucket(bucket).key(&key).body(body)
         .content_type("application/octet-stream").send().await
         .map_err(format_s3_error)?;
@@ -1377,7 +1587,7 @@ async fn fetch_validate_and_cache_server_time(
 #[tauri::command]
 async fn autentico_login(app: tauri::AppHandle, state: State<'_, AppState>, username: String, password: String) -> Result<LoginResponse, String> {
     let base_url = get_autentico_url()?;
-    let client = reqwest::Client::new();
+    let client = build_http_client();
     let resp = client
         .post(format!("{}/api/v1/auth/login", base_url))
         .header("X-Autentico-API-Version", "1")
@@ -1411,7 +1621,7 @@ async fn autentico_logout(state: State<'_, AppState>) -> Result<(), String> {
     if let Ok(token) = get_credential(KEYRING_JWT) {
         if !token.is_empty() {
             if let Ok(base_url) = get_autentico_url() {
-                let client = reqwest::Client::new();
+                let client = build_http_client();
                 let _ = client
                     .post(format!("{}/api/v1/auth/logout", base_url))
                     .header("X-Autentico-API-Version", "1")
@@ -1430,7 +1640,7 @@ async fn autentico_validate(app: tauri::AppHandle, state: State<'_, AppState>) -
     let token = get_credential(KEYRING_JWT).map_err(|_| "No session".to_string())?;
     if token.is_empty() { return Err("No session".to_string()); }
     let base_url = get_autentico_url()?;
-    let client = reqwest::Client::new();
+    let client = build_http_client();
     let resp = client
         .post(format!("{}/api/v1/auth/validate", base_url))
         .header("X-Autentico-API-Version", "1")
@@ -1463,7 +1673,7 @@ async fn autentico_refresh(app: tauri::AppHandle, state: State<'_, AppState>) ->
     let token = get_credential(KEYRING_JWT).map_err(|_| "No session".to_string())?;
     if token.is_empty() { return Err("No session".to_string()); }
     let base_url = get_autentico_url()?;
-    let client = reqwest::Client::new();
+    let client = build_http_client();
     let resp = client
         .post(format!("{}/api/v1/auth/refresh", base_url))
         .header("X-Autentico-API-Version", "1")
@@ -1551,9 +1761,13 @@ pub struct TasksData {
 }
 
 #[tauri::command]
-async fn read_tasks(app: tauri::AppHandle, org_id: String, force_refresh: bool) -> Result<String, String> {
+async fn read_tasks(app: tauri::AppHandle, state: State<'_, AppState>, org_id: String, force_refresh: bool) -> Result<String, String> {
     let local_path = get_shared_json_path(&app, &org_id, "tasks.json");
     let meta_path = get_json_meta_path(&app, &org_id, "tasks.json");
+
+    if force_refresh && is_dirty(&app, &org_id, "tasks.json") {
+        return Err("You have unsynced local changes. They will sync within 60 seconds. Try refresh again shortly.".to_string());
+    }
 
     let mut json = if !force_refresh && local_path.exists() {
         std::fs::read_to_string(&local_path).unwrap_or_default()
@@ -1562,6 +1776,7 @@ async fn read_tasks(app: tauri::AppHandle, org_id: String, force_refresh: bool) 
     };
 
     if json.is_empty() {
+        check_read_allowed(&state, ApiBucket::Active)?;
         let (client, bucket) = get_s3_client().await?;
         let key = format!("{}/shared/tasks/tasks.json", org_id);
         match client.get_object().bucket(&bucket).key(&key).send().await {
@@ -1616,7 +1831,7 @@ async fn write_tasks(app: tauri::AppHandle, state: State<'_, AppState>, org_id: 
 async fn fetch_autentico_users() -> Result<String, String> {
     let base_url = get_autentico_url()?;
     let admin_token = std::env::var("AUTENTICO_ADMIN_TOKEN").unwrap_or_else(|_| "".to_string());
-    let client = reqwest::Client::new();
+    let client = build_http_client();
     let resp = client
         .get(format!("{}/api/v1/admin/users", base_url))
         .header("X-Autentico-Admin-Token", admin_token)
@@ -1662,14 +1877,21 @@ pub struct CalendarData {
 }
 
 #[tauri::command]
-async fn read_calendar(app: tauri::AppHandle, org_id: String, force_refresh: bool) -> Result<String, String> {
+async fn read_calendar(app: tauri::AppHandle, state: State<'_, AppState>, org_id: String, force_refresh: bool) -> Result<String, String> {
     let local_path = get_shared_json_path(&app, &org_id, "events.json");
     let meta_path = get_json_meta_path(&app, &org_id, "events.json");
+
+    if force_refresh && is_dirty(&app, &org_id, "events.json") {
+        return Err("You have unsynced local changes. They will sync within 60 seconds. Try refresh again shortly.".to_string());
+    }
+
     if !force_refresh && local_path.exists() {
         if let Ok(local_data) = std::fs::read_to_string(&local_path) {
             return Ok(local_data);
         }
     }
+
+    check_read_allowed(&state, ApiBucket::Active)?;
     let (client, bucket) = get_s3_client().await?;
     let key = format!("{}/shared/calendar/events.json", org_id);
     let json = match client.get_object().bucket(&bucket).key(&key).send().await {
@@ -1727,15 +1949,22 @@ pub struct ProjectsData {
 }
 
 #[tauri::command]
-async fn read_projects(app: tauri::AppHandle, org_id: String, force_refresh: bool) -> Result<String, String> {
+async fn read_projects(app: tauri::AppHandle, state: State<'_, AppState>, org_id: String, force_refresh: bool) -> Result<String, String> {
     let local_path = get_shared_json_path(&app, &org_id, "projects.json");
     let meta_path = get_json_meta_path(&app, &org_id, "projects.json");
+
+    if force_refresh && is_dirty(&app, &org_id, "projects.json") {
+        return Err("You have unsynced local changes. They will sync within 60 seconds. Try refresh again shortly.".to_string());
+    }
+
     let mut json = if !force_refresh && local_path.exists() {
         std::fs::read_to_string(&local_path).unwrap_or_default()
     } else {
         String::new()
     };
+
     if json.is_empty() {
+        check_read_allowed(&state, ApiBucket::Active)?;
         let (client, bucket) = get_s3_client().await?;
         let key = format!("{}/shared/projects/projects.json", org_id);
         match client.get_object().bucket(&bucket).key(&key).send().await {
@@ -1812,6 +2041,10 @@ pub fn run() {
         ])
         .setup(|app| {
             log("UMS backend ready");
+            log(&format!(
+                "Reliability v1: {} (set UMS_RELIABILITY_V1=off in .env to roll back)",
+                if reliability_v1_enabled() { "ENABLED" } else { "DISABLED" }
+            ));
 
             let loaded_budget = load_budget(app.handle());
             {
@@ -1844,6 +2077,19 @@ pub fn run() {
                 loop {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     let state = flush_handle.state::<AppState>();
+
+                    // Re-queue dirty pipelines on cached-JWT boot
+                    if let Ok(token) = get_credential(KEYRING_JWT) {
+                        if !token.is_empty() {
+                            if let Ok(claims) = verify_jwt(&token) {
+                                if let Ok(user) = translate_to_user(&claims) {
+                                    let org_id = user.org.replace(" ", "_");
+                                    requeue_dirty_pipelines(&flush_handle, &state, &org_id);
+                                }
+                            }
+                        }
+                    }
+
                     let has_json = {
                         let guard = state.pending_json_writes.lock().unwrap();
                         !guard.is_empty()
@@ -1851,26 +2097,9 @@ pub fn run() {
                     if has_json {
                         flush_pending_json(flush_handle.clone(), flush_handle.state::<AppState>()).await;
                     }
-                    let mut to_flush = Vec::new();
-                    {
-                        let mut guard = state.pending_uploads.lock().unwrap();
-                        let now = Instant::now();
-                        let mut keys_to_remove = Vec::new();
-                        for (k, (path, time)) in guard.iter() {
-                            if now.duration_since(*time) >= Duration::from_secs(3600) {
-                                to_flush.push((k.clone(), path.clone()));
-                                keys_to_remove.push(k.clone());
-                            }
-                        }
-                        for k in keys_to_remove { guard.remove(&k); }
-                    }
-                    if !to_flush.is_empty() {
-                        let _ = flush_handle.emit("sync-status", serde_json::json!({ "status": "flushing", "message": format!("Syncing {} files...", to_flush.len()) }));
-                        for (k, path) in to_flush {
-                            let _ = upload_local_file(flush_handle.clone(), path.to_string_lossy().to_string(), k).await;
-                        }
-                        let _ = flush_handle.emit("sync-status", serde_json::json!({ "status": "success", "message": "Background sync complete." }));
-                    }
+
+                    // Upload queue flush (v1 = preserve-on-fail, v0 = drain-all)
+                    flush_upload_queue(&flush_handle, &state, false).await;
                 }
             });
 

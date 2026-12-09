@@ -214,3 +214,46 @@ All TODOs, deferred items, and known gaps live here. Never in code comments. Eac
 - **Owner:** Petro@ATG
 - **Scope:** Stage 09c
 - **Date added:** 2026-12-08
+
+### DOC-052: Systematic retry/backoff strategy missing
+
+- **Description:** No exponential backoff anywhere. JSON flush retries at fixed 60s regardless of failure count. Sustained outage = 1 failed attempt/60s per item indefinitely. Design: per-pipeline failure counter, backoff 2min→5min→15min→60min, reset on success.
+- **Blocking:** no
+- **Scope:** Stage 09c
+- **Date added:** 2026-12-08
+
+### DOC-053: No user-visible sync/offline indicator
+
+- **Description:** `sync-status` event fires but no UI surface consumes it persistently. Users can't tell if online, retrying, or offline. Need header pill: "Synced 2m ago" / "Offline — retrying in 30s" / "3 changes pending".
+- **Blocking:** no
+- **Scope:** Stage 09c
+- **Date added:** 2026-12-08
+
+### DOC-054: HTTP timeout via env toggle (0.3.1 partial fix)
+
+- **Description:** Autentico auth calls now use `build_http_client()` with 15s timeout + 5s connect timeout (gated by `UMS_RELIABILITY_V1`). If toggle causes issues on slow LANs, set `UMS_RELIABILITY_V1=off`. Fully remove toggle after 09c validates stability.
+- **Blocking:** no
+- **Owner:** Petro@ATG
+- **Scope:** 0.3.1 (toggled) → remove toggle in 09c
+- **Date added:** 2026-12-08
+
+### DOC-055: Upload queue drops items on transient failure — FIXED (toggled)
+
+- **Description:** v1 of `flush_upload_queue` preserves uploads on failure (retries next 60s cycle). Rolled back by `UMS_RELIABILITY_V1=off`. Retry-forever risk logged as DOC-052 for proper backoff implementation.
+- **Blocking:** no — fixed in 0.3.1
+- **Scope:** 0.3.1
+- **Resolved:** 2026-12-08
+
+### DOC-056: `perform_initial_sync` can take 30+ min on slow network
+
+- **Description:** Now aborts at Paused budget level via v1 toggle. Still uploads every file on every login (no ETag skip). Full fix requires local sync-state manifest — see DOC-049.
+- **Blocking:** no — partial fix in 0.3.1, full fix in 09c
+- **Scope:** 09c (combined with DOC-049)
+- **Date added:** 2026-12-08
+
+### DOC-057: No circuit breaker for Autentico validate retries
+
+- **Description:** If AuthContext polls validate periodically and calls hang, concurrent hanging calls may stack. HTTP timeout (via `build_http_client`) caps individual call duration but doesn't prevent stacking. Needs: single-flight enforcement + 3-strike circuit breaker.
+- **Blocking:** no — mitigated by HTTP timeout
+- **Scope:** Stage 09c
+- **Date added:** 2026-12-08

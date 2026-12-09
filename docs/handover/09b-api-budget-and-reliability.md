@@ -71,3 +71,22 @@ Six new DECs locked: DEC-059 (retroactive), DEC-061, DEC-061a, DEC-062 (deferred
 | `ums-app/src-tauri/src/lib.rs` | `// Path: ums-app/src-tauri/src/lib.rs` | ~1800 |
 | `docs/architecture/DECISIONS.md` | `# Architecture Decision Log` | grows per DEC addition |
 | `docs/backlog/BACKLOG.md` | `# Documentation Debt Register` | grows per DOC addition |
+
+## 5b. Reliability v1 Toggle (0.3.1 addendum)
+
+All behavior-changing reliability fixes in 0.3.1 are gated behind the env var `UMS_RELIABILITY_V1`:
+
+| Fix | v0 (rollback) | v1 (default) |
+| :--- | :--- | :--- |
+| HTTP client timeout (auth) | No timeout (can hang) | 15s timeout + 5s connect |
+| Upload queue on failure | Drain-all (drops failures) | Preserve-on-fail (retries 60s) |
+| Initial sync budget abort | Uploads all files | Aborts at Paused budget |
+
+**Rollback procedure:**
+1. Add `UMS_RELIABILITY_V1=off` to `.env`
+2. Restart app (tray → Quit, then relaunch)
+3. Verify log line: `Reliability v1: DISABLED`
+
+**Budget charging is always on** regardless of toggle — this is a safety fix, not a behavior change.
+
+**Full removal of toggle:** planned for Stage 09c once v1 behavior is validated in production.

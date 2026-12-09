@@ -10,7 +10,7 @@ import dayGridPlugin from '@fullcalendar/daygrid';
 import timeGridPlugin from '@fullcalendar/timegrid';
 import listPlugin from '@fullcalendar/list';
 import interactionPlugin from '@fullcalendar/interaction';
-import { X, Download, RefreshCw, MapPin, Video, HelpCircle } from 'lucide-react';
+import { X, Download, RefreshCw, MapPin, Video, HelpCircle, Lock } from 'lucide-react';
 import { createEvent } from 'ics';
 import { useToast } from '../context/ToastContext';
 
@@ -266,13 +266,25 @@ export default function Calendar() {
             if (!formData.meeting_link.trim()) { toast('Meeting link is required for online meetings', 'error'); return; }
         }
 
+        // Validate dates before calling toISOString (prevents crash on invalid input)
+        const startDate = new Date(formData.start_time);
+        const endDate = new Date(formData.end_time);
+        if (isNaN(startDate.getTime()) || isNaN(endDate.getTime())) {
+            toast('Invalid start or end time', 'error');
+            return;
+        }
+        if (endDate.getTime() <= startDate.getTime()) {
+            toast('End time must be after start time', 'error');
+            return;
+        }
+
         if (selectedEvent) {
             const updated = events.map(e => e.id === selectedEvent.id ? {
                 ...e,
                 title: formData.title,
                 description: formData.description,
-                start_time: new Date(formData.start_time).toISOString(),
-                end_time: new Date(formData.end_time).toISOString(),
+                start_time: startDate.toISOString(),
+                end_time: endDate.toISOString(),
                 location_type: formData.location_type,
                 location: formData.location,
                 meeting_link: formData.meeting_link,
@@ -286,8 +298,8 @@ export default function Calendar() {
                 id: `evt-${Date.now()}`,
                 title: formData.title,
                 description: formData.description,
-                start_time: new Date(formData.start_time).toISOString(),
-                end_time: new Date(formData.end_time).toISOString(),
+                start_time: startDate.toISOString(),
+                end_time: endDate.toISOString(),
                 all_day: formData.all_day,
                 location_type: formData.location_type,
                 location: formData.location,
@@ -360,7 +372,6 @@ export default function Calendar() {
 
     const isViewingReadOnly = selectedEvent ? !canEdit(selectedEvent) : false;
 
-    // Build combined events with priority-tinted task pills
     const combinedEvents = [
         ...events.map(e => ({
             id: e.id,
@@ -404,7 +415,6 @@ export default function Calendar() {
         }))
     ];
 
-    // Custom pill rendering: avatar initial for shadow events, plain text for real meetings
     const renderEventContent = (arg: any) => {
         const sourceType = arg.event.extendedProps.sourceType;
         if (sourceType === 'event') {
@@ -504,6 +514,13 @@ export default function Calendar() {
                             <h2 className="modal-title">{selectedEvent ? 'Event Details' : 'New Event'}</h2>
                             <button className="modal-close" onClick={() => setIsModalOpen(false)}><X size={20} /></button>
                         </div>
+
+                        {isViewingReadOnly && (
+                            <div style={{ padding: '10px 14px', background: 'rgba(245, 171, 130, 0.12)', border: '1px solid var(--ubv-warning)', borderRadius: '6px', fontSize: '12px', color: 'var(--ubv-warning)', marginTop: '12px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                <Lock size={14} />
+                                <span>Read-only. Only the creator or a manager can edit this event. You can still export to .ics.</span>
+                            </div>
+                        )}
 
                         <div style={{ flex: 1, overflowY: 'auto', paddingRight: '8px' }}>
                             <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', marginTop: '8px' }}>

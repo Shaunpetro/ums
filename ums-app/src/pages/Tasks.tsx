@@ -80,7 +80,6 @@ export default function Tasks() {
         localStorage.setItem('ums-tasks-view', viewMode);
     }, [viewMode]);
 
-    // Accept navigation state from other modules (Calendar, Projects)
     useEffect(() => {
         const state = location.state as any;
         if (!state) return;
@@ -139,7 +138,6 @@ export default function Tasks() {
         return () => { unlisten.then(f => f()); };
     }, [orgId]);
 
-    // Process pending action once tasks are loaded
     useEffect(() => {
         if (!pendingActionRef.current || loading) return;
         const action = pendingActionRef.current;
@@ -182,6 +180,17 @@ export default function Tasks() {
         return canEditAll(task) || task.assignee_id === user.id;
     };
 
+    // Unsaved-edit guard helper
+    const hasUnsavedEdits = () => {
+        if (!selectedTask || !editTask) return false;
+        return JSON.stringify(selectedTask) !== JSON.stringify(editTask);
+    };
+
+    const confirmDiscardIfDirty = (): boolean => {
+        if (!hasUnsavedEdits()) return true;
+        return window.confirm('You have unsaved changes to this task. Discard them?');
+    };
+
     const handleCreateTask = async () => {
         if (!newTask.title || !newTask.assignee_id) { toast('Title and Assignee are required', 'error'); return; }
         if (newTask.category === 'project' && !newTask.project_id) { toast('Please select a project for this Project Task', 'error'); return; }
@@ -222,7 +231,6 @@ export default function Tasks() {
             return;
         }
 
-        // Fix D1: completed_at tracks status transitions from modal too
         let completed_at = editTask.completed_at;
         if (editTask.status === 'done' && selectedTask.status !== 'done') {
             completed_at = new Date().toISOString();
@@ -230,7 +238,6 @@ export default function Tasks() {
             completed_at = null;
         }
 
-        // Fix D6: clear blocked_reason when status is no longer blocked
         const blocked_reason = editTask.status === 'blocked' ? editTask.blocked_reason : null;
 
         const toSave: Task = { ...editTask, completed_at, blocked_reason, updated_at: new Date().toISOString() };
@@ -262,6 +269,7 @@ export default function Tasks() {
         toast('Task deleted', 'success');
     };
 
+    // Bug fix: intercept drops to Blocked without reason
     const handleDragEnd = async (result: DropResult) => {
         if (!result.destination) return;
         if (result.destination.droppableId === result.source.droppableId) return;
@@ -275,6 +283,15 @@ export default function Tasks() {
         }
 
         const newStatus = result.destination.droppableId;
+
+        // Intercept: moving to Blocked requires a reason (opens modal to prompt)
+        if (newStatus === 'blocked' && !task.blocked_reason) {
+            setSelectedTask(task);
+            setEditTask({ ...task, status: 'blocked', blocked_reason: '' });
+            toast('A blocked reason is required. Please fill it in.', 'info');
+            return;
+        }
+
         const completedAt = newStatus === 'done' ? new Date().toISOString() : null;
 
         const updated = tasks.map(t => t.id === task.id ? {
@@ -328,7 +345,6 @@ export default function Tasks() {
         return d >= weekAgo && d <= now;
     };
 
-    // Fix A1/A2: owner filter scopes visible tasks and stats for management
     const ownerFilteredTasks = ownerFilter === 'mine'
         ? tasks.filter(t => t.assignee_id === user.id || t.created_by === user.id)
         : tasks;
@@ -383,7 +399,6 @@ export default function Tasks() {
 
     if (loading) return <div className="marker" style={{ padding: '48px' }}>Loading Tasks...</div>;
 
-    // Fix D2: board view honors showArchived (previously always filtered archived out)
     const boardTasks = visibleTasks
         .filter(t => showArchived ? t.archived : !t.archived)
         .filter(t => !projectFilter || t.project_id === projectFilter);
@@ -639,11 +654,11 @@ export default function Tasks() {
             )}
 
             {selectedTask && editTask && (
-                <div className="modal-overlay open" onClick={() => { setSelectedTask(null); setEditTask(null); }} style={{ zIndex: 99999 }}>
+                <div className="modal-overlay open" onClick={() => { if (confirmDiscardIfDirty()) { setSelectedTask(null); setEditTask(null); } }} style={{ zIndex: 99999 }}>
                     <div className="modal-content glass-panel" onClick={e => e.stopPropagation()} style={{ maxWidth: '600px', width: '90vw' }}>
                         <div className="modal-header">
                             <h2 className="modal-title">Task Details</h2>
-                            <button className="modal-close" onClick={() => { setSelectedTask(null); setEditTask(null); }}><X size={20} /></button>
+                            <button className="modal-close" onClick={() => { if (confirmDiscardIfDirty()) { setSelectedTask(null); setEditTask(null); } }}><X size={20} /></button>
                         </div>
 
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', marginTop: '16px' }}>
@@ -657,7 +672,12 @@ export default function Tasks() {
                                     <label>Project</label>
                                     <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
                                         <input type="text" className="form-input" value={getProjectName(editTask.project_id) || 'Unknown'} disabled style={{ flex: 1 }} />
-                                        <button className="outline-btn" onClick={() => { setSelectedTask(null); setEditTask(null); navigate('/projects', { state: { openProjectId: editTask.project_id } }); }} style={{ display: 'flex', alignItems: 'center', gap: '6px', whiteSpace: 'nowrap' }}>
+                                        <button className="outline-btn" onClick={() => {
+                                            if (!confirmDiscardIfDirty()) return;
+                                            setSelectedTask(null);
+                                            setEditTask(null);
+                                            navigate('/projects', { state: { openProjectId: editTask.project_id } });
+                                        }} style={{ display: 'flex', alignItems: 'center', gap: '6px', whiteSpace: 'nowrap' }}>
                                             <ExternalLink size={14} /> View Project
                                         </button>
                                     </div>
@@ -698,7 +718,7 @@ export default function Tasks() {
                                 )}
                             </div>
                             <div style={{ display: 'flex', gap: '12px' }}>
-                                <button className="outline-btn" onClick={() => { setSelectedTask(null); setEditTask(null); }}>Cancel</button>
+                                <button className="outline-btn" onClick={() => { if (confirmDiscardIfDirty()) { setSelectedTask(null); setEditTask(null); } }}>Cancel</button>
                                 {canUpdateStatus(selectedTask) && (
                                     <button className="action-btn" onClick={handleSaveEdit} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                                         <Save size={16} /> Save Changes
