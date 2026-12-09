@@ -20,7 +20,7 @@ const NAV_ITEMS = [
     { path: '/', label: 'Dashboard', icon: <LayoutDashboard size={18} /> },
     { path: '/storage', label: 'Storage Drive', icon: <HardDrive size={18} /> },
     { path: '/clients', label: 'Clients & CRM', icon: <Building2 size={18} /> },
-    { path: '/calendar', label: 'Calendar', icon: <CalendarIcon size={18} /> }, // <-- ADDED
+    { path: '/calendar', label: 'Calendar', icon: <CalendarIcon size={18} /> },
     { path: '/tenders', label: 'Tenders', icon: <FileText size={18} /> },
     { path: '/invoices', label: 'Invoices', icon: <Receipt size={18} /> },
     { path: '/projects', label: 'Projects', icon: <Briefcase size={18} /> },
@@ -52,7 +52,11 @@ export default function AppShell() {
     const [syncChecked, setSyncChecked] = useState(false);
     const [syncReady, setSyncReady] = useState(false);
     const [syncConfig, setSyncConfig] = useState<any>(null);
+    
+    // Storage state
     const [storageUsed, setStorageUsed] = useState<number>(0);
+    const [storageQuota, setStorageQuota] = useState<number>(10 * 1024 * 1024 * 1024); // Default 10GB (IDrive e2 free tier)
+    
     const [isConnected, setIsConnected] = useState(true);
     const [apiError, setApiError] = useState<string | null>(null);
     const [pendingCount, setPendingCount] = useState(0);
@@ -138,19 +142,32 @@ export default function AppShell() {
 
     useEffect(() => {
         if (!credsSet) return;
-        const checkConnection = () => {
-            invoke<number>('get_storage_usage')
-                .then((bytes) => { setStorageUsed(bytes); setIsConnected(true); setApiError(null); })
-                .catch((err) => {
-                    let msg = "Connection failed.";
-                    if (err.includes("AccessDenied") || err.includes("limit exceeded")) msg = "FileLu API limit exceeded.";
-                    else if (err.includes("dispatch failure") || err.includes("network")) msg = "Network error.";
-                    setIsConnected(false);
-                    setApiError(msg);
-                });
+        const checkConnection = async () => {
+            try {
+                // Fetch the configured quota from the backend
+                const quota = await invoke<number>('get_storage_quota').catch(() => 10 * 1024 * 1024 * 1024);
+                setStorageQuota(quota);
+
+                // Fetch the current usage
+                const bytes = await invoke<number>('get_storage_usage');
+                setStorageUsed(bytes);
+                setIsConnected(true);
+                setApiError(null);
+            } catch (err: any) {
+                let msg = "Connection failed.";
+                const errStr = String(err);
+                if (errStr.includes("AccessDenied")) msg = "Access denied. Check credentials.";
+                else if (errStr.includes("limit exceeded")) msg = "S3 API limit exceeded.";
+                else if (errStr.includes("dispatch failure") || errStr.includes("network") || errStr.includes("connect")) msg = "Network error.";
+                else if (errStr.includes("storage is full") || errStr.includes("StorageLimitExceeded")) msg = "Storage is full. Upgrade plan.";
+                
+                setIsConnected(false);
+                setApiError(msg);
+            }
         };
+        
         checkConnection();
-        const interval = setInterval(checkConnection, 3600000);
+        const interval = setInterval(checkConnection, 3600000); // 1 hour
         return () => clearInterval(interval);
     }, [credsSet]);
 
@@ -267,7 +284,7 @@ export default function AppShell() {
     const userRole = user.role ?? '';
     const userInitial = userName.charAt(0);
 
-    const quotaPercentage = Math.min((storageUsed / (100 * 1024 * 1024 * 1024)) * 100, 100);
+    const quotaPercentage = Math.min((storageUsed / (storageQuota || 1)) * 100, 100);
     const lastUpdated = new Date().toLocaleDateString();
     const finalConnectedState = credsSet && isConnected;
     const isFullySyncing = syncReady && finalConnectedState && !isFlushing && syncMode === 'active';
@@ -335,7 +352,7 @@ export default function AppShell() {
                     >
                         <div style={{ width: '8px', height: '8px', borderRadius: '50%', background: finalConnectedState ? 'var(--ubv-success)' : 'var(--ubv-danger)' }}></div>
                         <span className="marker" style={{ fontSize: '12px', fontWeight: 600, color: finalConnectedState ? 'var(--ubv-text-main)' : 'var(--ubv-danger)' }}>
-                            FileLu {finalConnectedState ? 'Connected' : 'Disconnected'}
+                            Storage {finalConnectedState ? 'Connected' : 'Disconnected'}
                         </span>
                         <span className="marker" style={{ fontSize: '11px', color: 'var(--ubv-warning)', marginLeft: 'auto', paddingRight: '12px' }}>
                             {isFlushing ? 'Syncing...' : pendingCount > 0 ? `${pendingCount} pending` : 'Synced'}
@@ -345,9 +362,9 @@ export default function AppShell() {
                     <div className="storage-quota">
                         <div className="flex-between" style={{ marginBottom: '8px' }}>
                             <span className="marker" style={{ fontSize: '11px' }}>Storage</span>
-                            <span className="marker" style={{ fontSize: '11px' }}>{formatSize(storageUsed)} / 100 GB</span>
+                            <span className="marker" style={{ fontSize: '11px' }}>{formatSize(storageUsed)} / {formatSize(storageQuota)}</span>
                         </div>
-                        <div className="quota-bar"><div className="quota-fill" style={{ width: `${quotaPercentage}%` }}></div></div>
+                        <div className="quota-bar"><div className="quota-fill" style={{ width: `${quotaPercentage}%`, background: quotaPercentage > 90 ? 'var(--ubv-danger)' : undefined }}></div></div>
                     </div>
 
                     <div className="sidebar-footer">

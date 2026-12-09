@@ -111,7 +111,8 @@ export default function Tasks() {
             const raw = await invoke<string>('fetch_autentico_users');
             setRoster(JSON.parse(raw));
         } catch (err) {
-            toast(`Failed to load users: ${err}`, 'error');
+            // Non-fatal: assignee dropdown will be empty. Console for debugging, no toast.
+            console.warn('Roster unavailable:', err);
         }
     };
 

@@ -17,7 +17,7 @@ export default function FileLuSetupModal({ onComplete, onLogout, onClose, apiErr
     const { toast } = useToast();
     const [accessKey, setAccessKey] = useState('');
     const [secretKey, setSecretKey] = useState('');
-    const [endpoint, setEndpoint] = useState('https://eu.s5lu.com');
+    const [endpoint, setEndpoint] = useState('https://s3.eu-west-3.idrivee2.com');
     const [bucket, setBucket] = useState('ums-prod');
     
     const [isExisting, setIsExisting] = useState(false);

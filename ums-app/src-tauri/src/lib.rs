@@ -364,6 +364,8 @@ fn reserve_poll_budget_via_state(state: &State<'_, AppState>, bucket: ApiBucket)
 // --- S3 CLIENT ---
 
 async fn get_s3_client() -> Result<(Client, String), String> {
+    // Priority: project root → ums-app → src-tauri. First found wins (dotenvy doesn't override).
+    let _ = dotenvy::from_filename("../../.env");
     let _ = dotenvy::from_filename("../.env");
     let _ = dotenvy::from_filename(".env");
 
@@ -578,7 +580,10 @@ async fn upload_local_file(
         let (client, bucket) = get_s3_client().await?;
         let body = ByteStream::from_path(&local_file_path)
             .await
-            .map_err(|e| format!("Could not open file for upload: {}", e))?;
+            .map_err(|e| {
+                log(&format!("File open error for '{}': {:?}", local_file_path, e));
+                format!("Could not open file for upload: {}", e)
+            })?;
         client
             .put_object()
             .bucket(bucket)
@@ -587,7 +592,10 @@ async fn upload_local_file(
             .content_type("application/octet-stream")
             .send()
             .await
-            .map_err(format_s3_error)?;
+            .map_err(|e| {
+                log(&format!("Raw S3 upload error for '{}': {:?}", s3_key, e));
+                format_s3_error(e)
+            })?;
         Ok::<(), String>(())
     }
     .await;
@@ -1267,6 +1275,21 @@ async fn get_storage_usage(app: tauri::AppHandle, state: State<'_, AppState>) ->
 }
 
 #[tauri::command]
+fn get_storage_quota() -> u64 {
+    // Reads from .env, defaults to 10 GB (IDrive e2 free tier)
+    let _ = dotenvy::from_filename("../../.env");
+    let _ = dotenvy::from_filename("../.env");
+    let _ = dotenvy::from_filename(".env");
+    
+    let gb: u64 = std::env::var("UMS_STORAGE_QUOTA_GB")
+        .unwrap_or_else(|_| "10".to_string())
+        .parse()
+        .unwrap_or(10);
+        
+    gb * 1024 * 1024 * 1024
+}
+
+#[tauri::command]
 async fn list_files(state: State<'_, AppState>, prefix: Option<String>) -> Result<Vec<S3Object>, String> {
     check_download_allowed(&state)?;
     check_read_allowed(&state, ApiBucket::Active)?;
@@ -1508,6 +1531,7 @@ pub struct ValidateResponse {
 }
 
 fn get_autentico_url() -> Result<String, String> {
+    let _ = dotenvy::from_filename("../../.env");
     let _ = dotenvy::from_filename("../.env");
     let _ = dotenvy::from_filename(".env");
     Ok(std::env::var("UMS_AUTENTICO_URL")
@@ -1831,6 +1855,7 @@ async fn write_tasks(app: tauri::AppHandle, state: State<'_, AppState>, org_id: 
 async fn fetch_autentico_users() -> Result<String, String> {
     let base_url = get_autentico_url()?;
     let admin_token = std::env::var("AUTENTICO_ADMIN_TOKEN").unwrap_or_else(|_| "".to_string());
+    let token_empty = admin_token.trim().is_empty();
     let client = build_http_client();
     let resp = client
         .get(format!("{}/api/v1/admin/users", base_url))
@@ -1838,7 +1863,15 @@ async fn fetch_autentico_users() -> Result<String, String> {
         .send().await
         .map_err(|e| format!("Cannot reach auth server: {}", e))?;
     if !resp.status().is_success() {
-        return Err(format!("Failed to fetch users: {}", resp.status()));
+        let status = resp.status();
+        let hint = if status.as_u16() == 401 && token_empty {
+            " (AUTENTICO_ADMIN_TOKEN missing — check .env)"
+        } else if status.as_u16() == 401 {
+            " (AUTENTICO_ADMIN_TOKEN rejected — does it match the server?)"
+        } else {
+            ""
+        };
+        return Err(format!("Team roster unavailable: {}{}", status, hint));
     }
     resp.text().await.map_err(|e| e.to_string())
 }
@@ -2037,13 +2070,25 @@ pub fn run() {
             autentico_login, autentico_logout, autentico_validate, autentico_refresh, get_cached_user,
             read_tasks, write_tasks, fetch_autentico_users,
             read_calendar, write_calendar,
-            read_projects, write_projects
+            read_projects, write_projects,
+            get_storage_quota
         ])
         .setup(|app| {
+            let _ = dotenvy::from_filename("../../.env");
+            let _ = dotenvy::from_filename("../.env");
+            let _ = dotenvy::from_filename(".env");
             log("UMS backend ready");
             log(&format!(
                 "Reliability v1: {} (set UMS_RELIABILITY_V1=off in .env to roll back)",
                 if reliability_v1_enabled() { "ENABLED" } else { "DISABLED" }
+            ));
+            // Diagnostic: is the admin token loaded?
+            let token_ok = std::env::var("AUTENTICO_ADMIN_TOKEN")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
+            log(&format!(
+                "Autentico admin token: {}",
+                if token_ok { "LOADED" } else { "MISSING — team roster will fail until .env is loaded" }
             ));
 
             let loaded_budget = load_budget(app.handle());

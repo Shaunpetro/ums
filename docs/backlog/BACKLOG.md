@@ -257,3 +257,12 @@ All TODOs, deferred items, and known gaps live here. Never in code comments. Eac
 - **Blocking:** no — mitigated by HTTP timeout
 - **Scope:** Stage 09c
 - **Date added:** 2026-12-08
+
+### DOC-058: AUTENTICO_ADMIN_TOKEN not loaded from root .env
+
+- **Description:** `dotenvy` only checked `../.env` (ums-app/.env) and `.env` (ums-app/src-tauri/.env), never `../../.env` (project root). When run from `src-tauri/` via `cargo tauri dev`, the admin token arrived empty → `X-Autentico-Admin-Token:` header was blank → Autentico returned 401 on `/api/v1/admin/users` → roster never loaded → assignee/attendee/PM dropdowns empty. Users saw misleading "Failed to fetch users: 401 Unauthorized" toast.
+- **Fix:** Added `../../.env` to dotenv lookup chain in `get_s3_client()` and `get_autentico_url()`. Added startup log confirming token status. Improved 401 error message to distinguish missing vs. rejected token.
+- **Blocking:** yes — roster-dependent features unusable without manual .env copy to `ums-app/`
+- **Owner:** Petro@ATG
+- **Scope:** 0.3.1
+- **Resolved:** 2026-12-09

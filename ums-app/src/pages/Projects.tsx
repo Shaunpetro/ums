@@ -98,7 +98,7 @@ export default function Projects() {
             const raw = await invoke<string>('fetch_autentico_users');
             setRoster(JSON.parse(raw));
         } catch (err) {
-            toast(`Failed to load users: ${err}`, 'error');
+            console.warn('Roster unavailable:', err);
         }
     };
 

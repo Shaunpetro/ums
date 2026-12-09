@@ -138,8 +138,12 @@ export default function Calendar() {
             })));
 
             if (roster.length === 0) {
-                const rawRoster = await invoke<string>('fetch_autentico_users');
-                setRoster(JSON.parse(rawRoster));
+                try {
+                    const rawRoster = await invoke<string>('fetch_autentico_users');
+                    setRoster(JSON.parse(rawRoster));
+                } catch (err) {
+                    console.warn('Roster unavailable:', err);
+                }
             }
         } catch (err) {
             console.error(err);
@@ -616,7 +620,7 @@ export default function Calendar() {
                                 <div className="form-group">
                                     <label>Attendees ({formData.attendees.length} selected)</label>
                                     {roster.length === 0 ? (
-                                        <div className="marker" style={{ fontSize: '12px', color: 'var(--ubv-warning)' }}>Could not load team roster. Check that Autentico is running.</div>
+                                        <div className="marker" style={{ fontSize: '12px', color: 'var(--ubv-warning)' }}>Team roster unavailable. Check that Autentico is running and AUTENTICO_ADMIN_TOKEN is configured.</div>
                                     ) : (
                                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '8px' }}>
                                             {roster.map(u => (
