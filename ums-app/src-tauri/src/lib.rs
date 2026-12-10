@@ -3,6 +3,7 @@
 // single-instance enforcement, merge-on-write conflict resolution, and live pipelines.
 // Reliability v1 behavior is toggled via UMS_RELIABILITY_V1 env var (default: enabled).
 // Set UMS_RELIABILITY_V1=off in .env to roll back to 0.3.0 behavior at runtime.
+// Autentico admin token: runtime env var first, else the value embedded by build.rs (DOC-068).
 
 mod rbac;
 
@@ -261,7 +262,7 @@ fn build_http_client() -> reqwest::Client {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     } else {
-        // v0: no timeout (original behavior — can hang indefinitely on slow/down Autentico)
+        // v0: no timeout (original behavior - can hang indefinitely on slow/down Autentico)
         reqwest::Client::new()
     }
 }
@@ -616,7 +617,7 @@ async fn upload_local_file(
     local_file_path: String,
     s3_key: String,
 ) -> Result<(), String> {
-    // Budget: writes charge Active, spill to Reserve if exhausted (always on — safety)
+    // Budget: writes charge Active, spill to Reserve if exhausted (always on - safety)
     let charged = reserve_write_budget(&app, state, ApiBucket::Active, 1)?;
 
     let result = async {
@@ -963,7 +964,7 @@ async fn flush_upload_queue(app: &tauri::AppHandle, state: &AppState, force: boo
                     success += 1;
                 }
                 Err(_) => {
-                    // Stays in queue — retries next cycle
+                    // Stays in queue - retries next cycle
                     fail += 1;
                 }
             }
@@ -978,7 +979,7 @@ async fn flush_upload_queue(app: &tauri::AppHandle, state: &AppState, force: boo
             log(&format!("Upload queue: {} succeeded, {} deferred for retry", success, fail));
         }
     } else {
-        // v0: original drain-all behavior — failures silently dropped
+        // v0: original drain-all behavior - failures silently dropped
         let files: Vec<(String, PathBuf)> = {
             let mut guard = state.pending_uploads.lock().unwrap();
             if force {
@@ -1581,6 +1582,26 @@ fn get_autentico_url() -> Result<String, String> {
         .unwrap_or_else(|_| "http://192.168.0.195:8080".to_string()))
 }
 
+// --- AUTENTICO ADMIN TOKEN (DOC-068) ---
+// Installed builds run from Program Files where no .env exists, so the CWD-relative dotenvy
+// lookups find nothing. build.rs embeds the token at compile time as UMS_BUILD_ADMIN_TOKEN.
+// A runtime env var (dev .env loaded by dotenvy, or a manual override) still wins, so the
+// token can be rotated on a single PC without a rebuild. Returns (token, source label).
+fn resolve_admin_token() -> (String, &'static str) {
+    let _ = dotenvy::from_filename("../../.env");
+    let _ = dotenvy::from_filename("../.env");
+    let _ = dotenvy::from_filename(".env");
+    if let Ok(v) = std::env::var("AUTENTICO_ADMIN_TOKEN") {
+        if !v.trim().is_empty() {
+            return (v, "runtime environment");
+        }
+    }
+    match option_env!("UMS_BUILD_ADMIN_TOKEN") {
+        Some(v) if !v.trim().is_empty() => (v.to_string(), "embedded at build"),
+        _ => (String::new(), "none"),
+    }
+}
+
 fn get_last_validate_path(app: &tauri::AppHandle) -> PathBuf {
     let mut path = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
     path.push("last_validate.txt");
@@ -1897,7 +1918,7 @@ async fn write_tasks(app: tauri::AppHandle, state: State<'_, AppState>, org_id: 
 #[tauri::command]
 async fn fetch_autentico_users() -> Result<String, String> {
     let base_url = get_autentico_url()?;
-    let admin_token = std::env::var("AUTENTICO_ADMIN_TOKEN").unwrap_or_else(|_| "".to_string());
+    let (admin_token, _source) = resolve_admin_token();
     let token_empty = admin_token.trim().is_empty();
     let client = build_http_client();
     
@@ -1913,9 +1934,9 @@ async fn fetch_autentico_users() -> Result<String, String> {
     if !resp.status().is_success() {
         let status = resp.status();
         let hint = if status.as_u16() == 401 && token_empty {
-            " (AUTENTICO_ADMIN_TOKEN missing — check .env)"
+            " (AUTENTICO_ADMIN_TOKEN missing - this build has no embedded token; rebuild with it in .env or the CI secret)"
         } else if status.as_u16() == 401 {
-            " (AUTENTICO_ADMIN_TOKEN rejected — does it match the server?)"
+            " (AUTENTICO_ADMIN_TOKEN rejected - does it match the server?)"
         } else {
             ""
         };
@@ -2130,14 +2151,13 @@ pub fn run() {
                 "Reliability v1: {} (set UMS_RELIABILITY_V1=off in .env to roll back)",
                 if reliability_v1_enabled() { "ENABLED" } else { "DISABLED" }
             ));
-            // Diagnostic: is the admin token loaded?
-            let token_ok = std::env::var("AUTENTICO_ADMIN_TOKEN")
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false);
-            log(&format!(
-                "Autentico admin token: {}",
-                if token_ok { "LOADED" } else { "MISSING — team roster will fail until .env is loaded" }
-            ));
+            // Diagnostic: is the admin token available, and from where?
+            let (admin_token, token_source) = resolve_admin_token();
+            if admin_token.trim().is_empty() {
+                log("Autentico admin token: MISSING - team roster will fail (no runtime env var, none embedded at build)");
+            } else {
+                log(&format!("Autentico admin token: LOADED ({})", token_source));
+            }
 
             let loaded_budget = load_budget(app.handle());
             {
@@ -2261,7 +2281,7 @@ pub fn run() {
                         ("projects.json", "projects/projects.json", "projects"),
                     ] {
                         if is_dirty(&poll_handle, &org_id, file_name) {
-                            log(&format!("Poller skipping {} — dirty flag present", file_name));
+                            log(&format!("Poller skipping {} - dirty flag present", file_name));
                             continue;
                         }
 
