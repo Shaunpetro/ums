@@ -66,6 +66,9 @@ export default function AppShell() {
     const [companyLogos, setCompanyLogos] = useState<{ light: string; dark: string }>({ light: '', dark: '' });
     const [resolvedLogo, setResolvedLogo] = useState<string>('');
     const logoCacheRef = useRef<Record<string, string>>({});
+    
+    // Offline Auth State
+    const [authServerOffline, setAuthServerOffline] = useState(false);
 
     useEffect(() => {
         function handleClickOutside(event: MouseEvent) {
@@ -118,6 +121,23 @@ export default function AppShell() {
         invoke<{ all_set: boolean }>('get_filelu_credentials_status')
             .then(status => { setCredsSet(status.all_set); setCredChecked(true); })
             .catch(() => { setCredsSet(false); setCredChecked(true); });
+    }, [user]);
+
+    // --- NEW: Auth Server Availability Poller ---
+    useEffect(() => {
+        if (!user) return;
+        const checkAuthServer = async () => {
+            try {
+                await invoke('fetch_autentico_users');
+                setAuthServerOffline(false);
+            } catch (err) {
+                console.warn("Auth server offline:", err);
+                setAuthServerOffline(true);
+            }
+        };
+        checkAuthServer();
+        const interval = setInterval(checkAuthServer, 60000); // Check every minute
+        return () => clearInterval(interval);
     }, [user]);
 
     useEffect(() => {
@@ -385,7 +405,7 @@ export default function AppShell() {
             <main className="main-content" style={{ display: 'flex', flexDirection: 'column' }}>
                 
                 {syncMode === 'upload_only' && (
-                    <div style={{ background: 'rgba(245, 171, 130, 0.15)', border: '1px solid var(--ubv-warning)', color: 'var(--ubv-warning)', padding: '12px 24px', borderRadius: '8px', display: 'flex', alignItems: 'center', gap: '12px', margin: '0 16px' }}>
+                    <div style={{ background: 'rgba(245, 171, 130, 0.15)', border: '1px solid var(--ubv-warning)', color: 'var(--ubv-warning)', padding: '12px 24px', borderRadius: '8px', display: 'flex', alignItems: 'center', gap: '12px', margin: '0 16px 16px 16px' }}>
                         <AlertTriangle size={20} />
                         <div style={{ flex: 1 }}>
                             <strong>Device Suspended (Upload-Only Mode)</strong>
@@ -394,11 +414,22 @@ export default function AppShell() {
                     </div>
                 )}
                 {syncMode === 'disabled' && (
-                    <div style={{ background: 'rgba(235, 111, 101, 0.15)', border: '1px solid var(--ubv-danger)', color: 'var(--ubv-danger)', padding: '12px 24px', borderRadius: '8px', display: 'flex', alignItems: 'center', gap: '12px', margin: '0 16px' }}>
+                    <div style={{ background: 'rgba(235, 111, 101, 0.15)', border: '1px solid var(--ubv-danger)', color: 'var(--ubv-danger)', padding: '12px 24px', borderRadius: '8px', display: 'flex', alignItems: 'center', gap: '12px', margin: '0 16px 16px 16px' }}>
                         <XCircle size={20} />
                         <div style={{ flex: 1 }}>
                             <strong>Device Revoked</strong>
                             <div style={{ fontSize: '12px', marginTop: '2px' }}>Your session has been revoked. Sync is completely disabled. Contact your administrator.</div>
+                        </div>
+                    </div>
+                )}
+                {authServerOffline && (
+                    <div style={{ background: 'rgba(235, 111, 101, 0.15)', border: '1px solid var(--ubv-danger)', color: 'var(--ubv-danger)', padding: '12px 24px', borderRadius: '8px', display: 'flex', alignItems: 'center', gap: '12px', margin: '0 16px 16px 16px' }}>
+                        <AlertTriangle size={20} />
+                        <div style={{ flex: 1 }}>
+                            <strong>Auth Server Offline (Autentico)</strong>
+                            <div style={{ fontSize: '12px', marginTop: '2px' }}>
+                                The Autentico server is unreachable. You can continue working offline. New tasks, files, and project updates will sync when the server is back online.
+                            </div>
                         </div>
                     </div>
                 )}
@@ -415,16 +446,15 @@ export default function AppShell() {
                                 style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 12px', borderRadius: '6px', background: isCompanyDropdownOpen ? 'rgba(255,255,255,0.1)' : 'transparent', border: '1px solid var(--ubv-border)', position: 'relative' }}
                                 title={user.org}
                             >
-                                {resolvedLogo ? (
+                                {resolvedLogo && (
                                     <img
                                         src={resolvedLogo}
                                         alt={user.org}
-                                        style={{ height: '24px', maxWidth: '140px', objectFit: 'contain', display: 'block' }}
+                                        style={{ height: '20px', maxWidth: '100px', objectFit: 'contain', display: 'block' }}
                                         onError={() => setResolvedLogo('')}
                                     />
-                                ) : (
-                                    <span style={{ fontWeight: 700, color: 'var(--ubv-text-main)', fontSize: '13px' }}>{user.org}</span>
                                 )}
+                                <span style={{ fontWeight: 700, color: 'var(--ubv-text-main)', fontSize: '12px' }}>{user.org}</span>
                                 {alertCount > 0 && (
                                     <span style={{ position: 'absolute', top: '-4px', right: '-4px', width: '16px', height: '16px', borderRadius: '50%', background: 'var(--ubv-danger)', color: 'white', fontSize: '10px', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                                         {alertCount}

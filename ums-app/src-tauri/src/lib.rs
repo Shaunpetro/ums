@@ -68,16 +68,49 @@ fn get_credential_or_env(keyring_name: &str, env_name: &str) -> Result<String, S
     std::env::var(env_name).map_err(|_| format!("Missing credential '{}'", keyring_name))
 }
 
+// --- IMPROVED S3 ERROR FORMATTING ---
 fn format_s3_error<E: std::fmt::Debug>(e: E) -> String {
     let err_str = format!("{:?}", e);
-    if err_str.contains("Free plan daily request limit exceeded") {
-        "Daily API limit exceeded. Please wait 24 hours.".to_string()
-    } else if err_str.contains("AccessDenied") {
-        "Access denied. Please check your FileLu credentials.".to_string()
-    } else if err_str.contains("dispatch failure") || err_str.contains("connect") {
-        "Network error. Please check your internet connection.".to_string()
+
+    // Specific AWS SDK Connection Errors
+    if err_str.contains("HttpTimeoutError") || err_str.contains("Timeout") {
+        return "Connection timed out. The cloud server is taking too long to respond.".to_string();
+    }
+    if err_str.contains("ConnectError") || err_str.contains("ConnectionRefused") {
+        return "Could not reach the cloud server. Check your internet connection.".to_string();
+    }
+    if err_str.contains("IncompleteMessage") || err_str.contains("Connection reset") {
+        return "Upload interrupted. The connection dropped mid-transfer.".to_string();
+    }
+    
+    // Account & Credential Errors
+    if err_str.contains("StorageLimitExceeded") || err_str.contains("Not enough storage") {
+        return "Cloud storage is full. Delete files or upgrade your plan.".to_string();
+    }
+    if err_str.contains("AccessDenied") || err_str.contains("S3 access is not enabled") {
+        return "Access denied. Check your S3 credentials in Settings.".to_string();
+    }
+    if err_str.contains("InvalidAccessKeyId") {
+        return "Invalid Access Key. Please check your S3 credentials.".to_string();
+    }
+    
+    // File/Data Errors
+    if err_str.contains("NoSuchKey") {
+        return "File not found in cloud storage.".to_string();
+    }
+
+    // Fallback
+    "Cloud error. Check the app logs for technical details.".to_string()
+}
+
+// --- NEW: AUTENTICO ERROR FORMATTING ---
+fn format_auth_error(e: &reqwest::Error) -> String {
+    if e.is_connect() {
+        "Autentico server is offline or unreachable. Check the server PC and LAN connection.".to_string()
+    } else if e.is_timeout() {
+        "Autentico server is taking too long to respond (Timeout).".to_string()
     } else {
-        "Unexpected cloud error. Please check logs.".to_string()
+        format!("Auth connection failed: {}", e)
     }
 }
 
@@ -223,8 +256,8 @@ fn reliability_v1_enabled() -> bool {
 fn build_http_client() -> reqwest::Client {
     if reliability_v1_enabled() {
         reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     } else {
@@ -363,8 +396,8 @@ fn reserve_poll_budget_via_state(state: &State<'_, AppState>, bucket: ApiBucket)
 
 // --- S3 CLIENT ---
 
+// --- IMPROVED S3 CLIENT WITH LONGER TIMEOUTS ---
 async fn get_s3_client() -> Result<(Client, String), String> {
-    // Priority: project root → ums-app → src-tauri. First found wins (dotenvy doesn't override).
     let _ = dotenvy::from_filename("../../.env");
     let _ = dotenvy::from_filename("../.env");
     let _ = dotenvy::from_filename(".env");
@@ -374,7 +407,15 @@ async fn get_s3_client() -> Result<(Client, String), String> {
     let endpoint = get_credential_or_env(KEYRING_ENDPOINT, "FILELU_ENDPOINT").unwrap_or_else(|_| "https://eu.s5lu.com".to_string());
     let bucket = get_credential_or_env(KEYRING_BUCKET, "FILELU_BUCKET").unwrap_or_else(|_| "ums-prod".to_string());
 
-    let creds = Credentials::new(access_key, secret_key, None, None, "filelu");
+    let creds = Credentials::new(access_key, secret_key, None, None, "ums-s3");
+    
+    // FIX: Increase S3 timeouts for WAN (IDrive e2) cold starts
+    let timeout_config = aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+        .connect_timeout(Duration::from_secs(15)) // Allow 15s to establish connection
+        .read_timeout(Duration::from_secs(60))    // Allow 60s to read/write data
+        .operation_timeout(Duration::from_secs(120)) // Allow 2 minutes for full upload
+        .build();
+
     let config = aws_sdk_s3::Config::builder()
         .behavior_version(BehaviorVersion::latest())
         .credentials_provider(creds)
@@ -383,10 +424,12 @@ async fn get_s3_client() -> Result<(Client, String), String> {
         .force_path_style(true)
         .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
         .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
+        .timeout_config(timeout_config) // <-- Apply the new timeouts
         .build();
 
     Ok((Client::from_conf(config), bucket))
 }
+
 
 // --- DEVTOOLS ---
 #[tauri::command]
@@ -1857,11 +1900,16 @@ async fn fetch_autentico_users() -> Result<String, String> {
     let admin_token = std::env::var("AUTENTICO_ADMIN_TOKEN").unwrap_or_else(|_| "".to_string());
     let token_empty = admin_token.trim().is_empty();
     let client = build_http_client();
+    
     let resp = client
         .get(format!("{}/api/v1/admin/users", base_url))
         .header("X-Autentico-Admin-Token", admin_token)
         .send().await
-        .map_err(|e| format!("Cannot reach auth server: {}", e))?;
+        .map_err(|e| {
+            log(&format!("Auth Roster fetch failed: {:?}", e));
+            format_auth_error(&e) // <-- Use the new clear error
+        })?;
+        
     if !resp.status().is_success() {
         let status = resp.status();
         let hint = if status.as_u16() == 401 && token_empty {

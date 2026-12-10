@@ -1,12 +1,12 @@
 // Path: ums-app/src/pages/Projects.tsx
-// Purpose: Live Projects Kanban with cross-module navigation, search, filter, sort, inline task creation.
+// Purpose: Live Projects Kanban with cross-module navigation, search, filter, sort, inline task creation, CSV import.
 
 import { useEffect, useState, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useOutletContext, useLocation, useNavigate } from 'react-router-dom';
 import { listen } from '@tauri-apps/api/event';
 import { DragDropContext, Droppable, Draggable, DropResult } from '@hello-pangea/dnd';
-import { Plus, Archive, X, Save, Trash2, RefreshCw, Building2, Search, CheckSquare, AlertTriangle, Clock, ExternalLink } from 'lucide-react';
+import { Plus, Archive, X, Save, Trash2, RefreshCw, Building2, Search, CheckSquare, AlertTriangle, Clock, ExternalLink, Upload, Download } from 'lucide-react';
 import { useToast } from '../context/ToastContext';
 
 interface Project {
@@ -33,6 +33,24 @@ interface Task {
     completed_at: string | null; archived: boolean; blocked_reason: string | null; updated_at: string;
 }
 
+interface ParsedRow {
+    lineNumber: number;
+    name?: string;
+    description?: string;
+    client_name?: string;
+    priority?: string;
+    status?: string;
+    project_manager_name?: string;
+    project_manager_id?: string;
+    project_manager_display?: string;
+    start_date?: string;
+    target_end_date?: string;
+    extras?: Record<string, string>;
+    valid: boolean;
+    warning?: string;
+    error?: string;
+}
+
 const AVATAR_COLORS = ['#EB6F65', '#4a3b6b', '#2BB673', '#F5AB82', '#6ee7a0', '#9B59B6', '#4B9CD3', '#D4A017'];
 const KANBAN_COLUMNS = [
     { id: 'todo', title: 'To Do' },
@@ -43,6 +61,30 @@ const KANBAN_COLUMNS = [
 
 type FilterKey = 'all' | 'active' | 'high' | 'overdue';
 type SortKey = 'newest' | 'priority' | 'due' | 'name';
+
+function parseDelimitedLine(line: string, delimiter: string): string[] {
+    const result: string[] = [];
+    let current = '';
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') {
+            if (inQuotes && line[i + 1] === '"') {
+                current += '"';
+                i++;
+            } else {
+                inQuotes = !inQuotes;
+            }
+        } else if (ch === delimiter && !inQuotes) {
+            result.push(current);
+            current = '';
+        } else {
+            current += ch;
+        }
+    }
+    result.push(current);
+    return result.map(s => s.trim());
+}
 
 export default function Projects() {
     const { user } = useOutletContext<any>();
@@ -69,6 +111,11 @@ export default function Projects() {
     const [editProject, setEditProject] = useState<Project | null>(null);
     const [quickTask, setQuickTask] = useState({ title: '', assignee_id: '', due_date: '' });
     const [addingTask, setAddingTask] = useState(false);
+
+    const [isImportOpen, setIsImportOpen] = useState(false);
+    const [importRows, setImportRows] = useState<ParsedRow[]>([]);
+    const [includeExtras, setIncludeExtras] = useState(true);
+    const fileInputRef = useRef<HTMLInputElement>(null);
 
     const pendingOpenRef = useRef<string | null>(null);
 
@@ -151,10 +198,10 @@ export default function Projects() {
     };
 
     const canWrite = ['super_admin', 'devops_admin', 'pm', 'pa'].includes(user.role);
+    const canImport = ['super_admin', 'devops_admin', 'pm'].includes(user.role);
     const canEditProject = (project: Project) => project.created_by === user.id || ['super_admin', 'devops_admin', 'pm'].includes(user.role);
     const canDragProject = (_project: Project) => canWrite;
 
-    // Unsaved-edit guard helper
     const hasUnsavedEdits = () => {
         if (!selectedProject || !editProject) return false;
         return JSON.stringify(selectedProject) !== JSON.stringify(editProject);
@@ -191,7 +238,6 @@ export default function Projects() {
         toast('Project updated', 'success');
     };
 
-    // Bug fix: clean up orphaned project_id on linked tasks
     const handleDelete = async () => {
         if (!selectedProject || !canEditProject(selectedProject)) return;
         const linkedTaskCount = tasks.filter(t => t.project_id === selectedProject.id).length;
@@ -253,6 +299,225 @@ export default function Projects() {
         } finally {
             setAddingTask(false);
         }
+    };
+
+    // --- Import handlers ---
+
+    const downloadTemplate = () => {
+        const csv = [
+            'name,description,client_name,priority,status,project_manager_name,start_date,target_end_date',
+            'North Shaft Expansion,Phase 2 of shaft expansion,Anglo American,high,in_progress,Petro Malamule,2024-01-15,2025-06-30',
+            'Slurry Plant Upgrade,,VSC Mining,medium,todo,Palesa Mokoena,2024-03-01,2024-12-31',
+        ].join('\n');
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'ums-projects-template.csv';
+        a.click();
+        URL.revokeObjectURL(url);
+    };
+
+    const parseImportFile = (text: string): ParsedRow[] => {
+        const cleanText = text.replace(/^\uFEFF/, '');
+        const lines = cleanText.split(/\r?\n/).filter(l => l.trim().length > 0);
+        if (lines.length < 2) return [];
+
+        const headerLine = lines[0];
+        const counts = { ',': 0, '|': 0, '\t': 0 };
+        for (const ch of headerLine) {
+            if (ch === ',') counts[',']++;
+            else if (ch === '|') counts['|']++;
+            else if (ch === '\t') counts['\t']++;
+        }
+        const delimiter = (Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0] || ',') as string;
+
+        const header = parseDelimitedLine(headerLine, delimiter).map(h => h.toLowerCase().trim());
+
+        // Column alias resolver — first match wins
+        const col = (...aliases: string[]) => {
+            for (const a of aliases) {
+                const i = header.indexOf(a.toLowerCase());
+                if (i !== -1) return i;
+            }
+            return -1;
+        };
+
+        const idx = {
+            name: col('name', 'project_name', 'title', 'project', 'tender_name'),
+            description: col('description', 'desc', 'notes', 'summary'),
+            client_name: col('client_name', 'client', 'customer', 'company'),
+            priority: col('priority', 'importance'),
+            status: col('status', 'stage', 'state'),
+            project_manager_name: col('project_manager_name', 'project_manager', 'pm', 'pm_name', 'manager', 'owner', 'assigned_to'),
+            project_manager_id: col('project_manager_id', 'pm_id', 'manager_id'),
+            start_date: col('start_date', 'start', 'began'),
+            target_end_date: col('target_end_date', 'due_date', 'end_date', 'deadline', 'submission_date', 'date_submitted'),
+        };
+
+        // Extra columns to fold into description
+        const extraCols: Record<string, number> = {
+            tracker_no: col('tracker_no', 'tracker', 'tracker_number'),
+            reference: col('reference', 'ref', 'tender_no', 'tender_ref', 'tender_reference'),
+            type: col('type', 'tender_type', 'category', 'kind'),
+            date_submitted: col('date_submitted', 'submitted_date', 'submitted', 'submit_date'),
+        };
+
+        if (idx.name === -1) {
+            toast('Import failed: file must have a "name" / "project_name" / "title" column', 'error');
+            return [];
+        }
+
+        const get = (parts: string[], i: number) => i >= 0 ? (parts[i] || '').trim() : '';
+
+        const parsed: ParsedRow[] = [];
+        for (let i = 1; i < lines.length; i++) {
+            const parts = parseDelimitedLine(lines[i], delimiter);
+            const name = get(parts, idx.name);
+            if (!name) continue;
+
+            const pmNameRaw = get(parts, idx.project_manager_name);
+            const pmIdRaw = get(parts, idx.project_manager_id);
+
+            let resolvedId = pmIdRaw;
+            let pmDisplay = pmIdRaw;
+            let warning: string | undefined;
+
+            if (!resolvedId && pmNameRaw) {
+                const match = roster.find(r => r.name.toLowerCase() === pmNameRaw.toLowerCase());
+                if (match) {
+                    resolvedId = match.id;
+                    pmDisplay = match.name;
+                } else {
+                    pmDisplay = `${pmNameRaw} (not found)`;
+                    warning = `PM not found`;
+                }
+            } else if (resolvedId) {
+                const match = roster.find(r => r.id === resolvedId);
+                pmDisplay = match ? match.name : resolvedId;
+            }
+
+            const rawPriority = get(parts, idx.priority).toLowerCase() || 'medium';
+            const priority = ['low', 'medium', 'high'].includes(rawPriority) ? rawPriority : 'medium';
+
+            const rawStatus = get(parts, idx.status).toLowerCase().replace(/\s+/g, '_') || 'todo';
+            const status = ['todo', 'in_progress', 'review', 'done'].includes(rawStatus) ? rawStatus : 'todo';
+
+            const start = get(parts, idx.start_date);
+            const end = get(parts, idx.target_end_date);
+            const startValid = start === '' || /^\d{4}-\d{2}-\d{2}$/.test(start);
+            const endValid = end === '' || /^\d{4}-\d{2}-\d{2}$/.test(end);
+
+            let error: string | undefined;
+            if (!startValid) error = 'Bad start date';
+            if (!endValid) error = 'Bad end date';
+
+            // Capture extras for folding into description
+            const extras: Record<string, string> = {};
+            for (const [key, colIdx] of Object.entries(extraCols)) {
+                const val = get(parts, colIdx);
+                if (val) extras[key] = val;
+            }
+
+            parsed.push({
+                lineNumber: i + 1,
+                name,
+                description: get(parts, idx.description),
+                client_name: get(parts, idx.client_name),
+                priority,
+                status,
+                project_manager_id: resolvedId || undefined,
+                project_manager_display: pmDisplay || undefined,
+                start_date: start || undefined,
+                target_end_date: end || undefined,
+                extras: Object.keys(extras).length > 0 ? extras : undefined,
+                valid: !error,
+                warning,
+                error,
+            });
+        }
+
+        return parsed;
+    };
+
+    const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        try {
+            const text = await file.text();
+            const rows = parseImportFile(text);
+            if (rows.length === 0) {
+                toast('No valid rows found in the file', 'error');
+                return;
+            }
+            setImportRows(rows);
+        } catch (err) {
+            toast(`Failed to read file: ${err}`, 'error');
+        }
+        if (fileInputRef.current) fileInputRef.current.value = '';
+    };
+
+    const handleImportConfirm = async () => {
+        const validRows = importRows.filter(r => r.valid);
+        if (validRows.length === 0) return;
+
+        const now = new Date().toISOString();
+        const existingNames = new Set(projects.map(p => p.name.toLowerCase()));
+
+        const imported: Project[] = [];
+        let skipped = 0;
+        for (let i = 0; i < validRows.length; i++) {
+            const row = validRows[i];
+            const nameLower = (row.name || '').toLowerCase();
+            if (existingNames.has(nameLower)) { skipped++; continue; }
+            existingNames.add(nameLower);
+
+            // Fold extras into description if enabled
+            let description = row.description || '';
+            if (includeExtras && row.extras) {
+                const metaLines: string[] = [];
+                if (row.extras.tracker_no) metaLines.push(`Tracker #: ${row.extras.tracker_no}`);
+                if (row.extras.reference) metaLines.push(`Ref: ${row.extras.reference}`);
+                if (row.extras.type) metaLines.push(`Type: ${row.extras.type}`);
+                if (row.extras.date_submitted) metaLines.push(`Submitted: ${row.extras.date_submitted}`);
+                if (metaLines.length > 0) {
+                    const block = `[Imported metadata]\n${metaLines.join('\n')}`;
+                    description = description ? `${description}\n\n${block}` : block;
+                }
+            }
+
+            imported.push({
+                id: `prj-${Date.now()}-${i}`,
+                name: row.name!,
+                description,
+                status: row.status || 'todo',
+                priority: row.priority || 'medium',
+                client_name: row.client_name || '',
+                project_manager_id: row.project_manager_id || '',
+                start_date: row.start_date || null,
+                target_end_date: row.target_end_date || null,
+                created_by: user.id,
+                created_at: now,
+                updated_at: now,
+                archived: false,
+            });
+        }
+
+        if (imported.length === 0) {
+            toast(`All ${validRows.length} project(s) already exist — nothing imported`, 'info');
+            setIsImportOpen(false);
+            setImportRows([]);
+            return;
+        }
+
+        await saveProjects([...imported, ...projects]);
+        setIsImportOpen(false);
+        setImportRows([]);
+
+        const msg = skipped > 0
+            ? `Imported ${imported.length} project(s). Skipped ${skipped} duplicate(s).`
+            : `Imported ${imported.length} project(s).`;
+        toast(msg, 'success');
     };
 
     const getUserName = (id: string) => { const u = roster.find(r => r.id === id); return u ? u.name : 'Unknown'; };
@@ -319,6 +584,11 @@ export default function Projects() {
 
     if (loading) return <div className="marker" style={{ padding: '48px' }}>Loading Projects...</div>;
 
+    const validCount = importRows.filter(r => r.valid).length;
+    const warnCount = importRows.filter(r => r.valid && r.warning).length;
+    const invalidCount = importRows.filter(r => !r.valid).length;
+    const extrasInFile = importRows.some(r => r.extras && Object.keys(r.extras).length > 0);
+
     return (
         <div className="projects-page">
             <div className="page-header flex-between" style={{ marginBottom: '24px' }}>
@@ -333,6 +603,11 @@ export default function Projects() {
                     <button className={`outline-btn ${showArchived ? 'active' : ''}`} onClick={() => setShowArchived(!showArchived)} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                         <Archive size={16} /> {showArchived ? 'Show Active' : 'Show Archived'}
                     </button>
+                    {canImport && (
+                        <button className="outline-btn" onClick={() => setIsImportOpen(true)} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <Upload size={16} /> Import
+                        </button>
+                    )}
                     {canWrite && <button className="action-btn" onClick={() => setIsCreateOpen(true)} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}><Plus size={16} /> New Project</button>}
                 </div>
             </div>
@@ -501,6 +776,128 @@ export default function Projects() {
                             <div style={{ display: 'flex', gap: '12px' }}>
                                 <button className="outline-btn" onClick={() => { if (confirmDiscardIfDirty()) { setSelectedProject(null); setEditProject(null); } }}>Close</button>
                                 {canEditProject(selectedProject) && <button className="action-btn" onClick={handleSaveEdit} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}><Save size={16} /> Save Changes</button>}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {isImportOpen && (
+                <div className="modal-overlay open" onClick={() => { setIsImportOpen(false); setImportRows([]); }} style={{ zIndex: 99999 }}>
+                    <div className="modal-content glass-panel" onClick={e => e.stopPropagation()} style={{ maxWidth: '900px', width: '90vw', maxHeight: '85vh', display: 'flex', flexDirection: 'column' }}>
+                        <div className="modal-header">
+                            <h2 className="modal-title">Import Historical Projects</h2>
+                            <button className="modal-close" onClick={() => { setIsImportOpen(false); setImportRows([]); }}><X size={20} /></button>
+                        </div>
+
+                        {importRows.length === 0 ? (
+                            <div style={{ flex: 1, padding: '32px', textAlign: 'center' }}>
+                                <Upload size={48} color="var(--ubv-brand-gradient-start)" style={{ marginBottom: '16px' }} />
+                                <h3 style={{ fontSize: '18px', marginBottom: '8px' }}>Select a CSV or text file</h3>
+                                <p className="marker" style={{ marginBottom: '24px' }}>One project per line. First line is the header.</p>
+
+                                <input
+                                    type="file"
+                                    accept=".csv,.txt,.tsv"
+                                    onChange={handleFileSelect}
+                                    style={{ display: 'none' }}
+                                    ref={fileInputRef}
+                                />
+                                <button className="action-btn" onClick={() => fileInputRef.current?.click()}>
+                                    Choose File
+                                </button>
+
+                                <div style={{ marginTop: '24px', padding: '16px', background: 'rgba(128,128,128,0.05)', borderRadius: '8px', textAlign: 'left', fontSize: '12px' }}>
+                                    <div className="marker" style={{ fontSize: '11px', textTransform: 'uppercase', marginBottom: '8px', letterSpacing: '1px' }}>
+                                        Expected Columns
+                                    </div>
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                                        <div><strong>name</strong> or <strong>project_name</strong> or <strong>title</strong> <em>(required)</em></div>
+                                        <div><code>description</code>, <code>client_name</code>/<code>client</code>, <code>priority</code> (low/medium/high), <code>status</code> (todo/in_progress/review/done)</div>
+                                        <div><code>project_manager_name</code>/<code>project_manager</code>/<code>pm</code> <em>or</em> <code>project_manager_id</code></div>
+                                        <div><code>start_date</code>, <code>target_end_date</code>/<code>due_date</code> (YYYY-MM-DD)</div>
+                                        <div style={{ marginTop: '6px', fontSize: '11px', color: 'var(--ubv-text-muted)' }}>Extra columns like <code>tracker_no</code>, <code>reference</code>, <code>type</code>, <code>date_submitted</code> will be folded into the description (optional, toggleable on import).</div>
+                                    </div>
+                                    <button className="text-btn" onClick={downloadTemplate} style={{ fontSize: '11px', marginTop: '12px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                        <Download size={12} /> Download Template CSV
+                                    </button>
+                                </div>
+                            </div>
+                        ) : (
+                            <div style={{ flex: 1, overflow: 'auto', marginTop: '16px' }}>
+                                <div style={{ marginBottom: '12px', fontSize: '13px', display: 'flex', gap: '16px', alignItems: 'center', flexWrap: 'wrap' }}>
+                                    <span><strong style={{ color: 'var(--ubv-success)' }}>{validCount}</strong> valid</span>
+                                    {warnCount > 0 && <span style={{ color: 'var(--ubv-warning)' }}><strong>{warnCount}</strong> with warnings</span>}
+                                    {invalidCount > 0 && <span style={{ color: 'var(--ubv-danger)' }}><strong>{invalidCount}</strong> invalid (will be skipped)</span>}
+                                    {extrasInFile && (
+                                        <label style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer' }}>
+                                            <input type="checkbox" checked={includeExtras} onChange={e => setIncludeExtras(e.target.checked)} />
+                                            Include extra columns in description
+                                        </label>
+                                    )}
+                                </div>
+                                <table style={{ width: '100%', fontSize: '12px', borderCollapse: 'collapse' }}>
+                                    <thead>
+                                        <tr style={{ borderBottom: '1px solid var(--ubv-border)', position: 'sticky', top: 0, background: 'var(--ubv-bg-elevated)' }}>
+                                            <th style={{ textAlign: 'left', padding: '8px' }}>#</th>
+                                            <th style={{ textAlign: 'left', padding: '8px' }}>Name</th>
+                                            <th style={{ textAlign: 'left', padding: '8px' }}>Client</th>
+                                            <th style={{ textAlign: 'left', padding: '8px' }}>Status</th>
+                                            <th style={{ textAlign: 'left', padding: '8px' }}>PM</th>
+                                            <th style={{ textAlign: 'left', padding: '8px' }}>Start</th>
+                                            <th style={{ textAlign: 'left', padding: '8px' }}>End</th>
+                                            <th style={{ textAlign: 'left', padding: '8px' }}>Extras</th>
+                                            <th style={{ textAlign: 'left', padding: '8px' }}>Result</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {importRows.map((row, idx) => (
+                                            <tr key={idx} style={{ borderBottom: '1px solid var(--ubv-border)', opacity: row.valid ? 1 : 0.5 }}>
+                                                <td style={{ padding: '8px' }}>{row.lineNumber}</td>
+                                                <td style={{ padding: '8px', maxWidth: '200px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={row.name}>{row.name || <em>—</em>}</td>
+                                                <td style={{ padding: '8px', maxWidth: '140px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={row.client_name}>{row.client_name || <em>—</em>}</td>
+                                                <td style={{ padding: '8px' }}>{row.status || <em>—</em>}</td>
+                                                <td style={{ padding: '8px' }}>{row.project_manager_display || <em>—</em>}</td>
+                                                <td style={{ padding: '8px' }}>{row.start_date || <em>—</em>}</td>
+                                                <td style={{ padding: '8px' }}>{row.target_end_date || <em>—</em>}</td>
+                                                <td style={{ padding: '8px', fontSize: '11px', color: 'var(--ubv-text-muted)' }}>
+                                                    {row.extras ? Object.entries(row.extras).map(([k, v]) => `${k}:${v}`).join(' · ') : <em>—</em>}
+                                                </td>
+                                                <td style={{ padding: '8px' }}>
+                                                    {row.valid ? (
+                                                        row.warning ? (
+                                                            <span className="badge warning">{row.warning}</span>
+                                                        ) : (
+                                                            <span className="badge success">✓</span>
+                                                        )
+                                                    ) : (
+                                                        <span className="badge danger">{row.error}</span>
+                                                    )}
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        )}
+
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '16px', borderTop: '1px solid var(--ubv-border)', paddingTop: '16px', flexShrink: 0 }}>
+                            <div>
+                                {importRows.length > 0 && (
+                                    <button className="outline-btn" onClick={() => setImportRows([])}>Choose Different File</button>
+                                )}
+                            </div>
+                            <div style={{ display: 'flex', gap: '8px' }}>
+                                <button className="outline-btn" onClick={() => { setIsImportOpen(false); setImportRows([]); }}>Cancel</button>
+                                {importRows.length > 0 && (
+                                    <button
+                                        className="action-btn"
+                                        onClick={handleImportConfirm}
+                                        disabled={validCount === 0}
+                                    >
+                                        Import {validCount} Project{validCount === 1 ? '' : 's'}
+                                    </button>
+                                )}
                             </div>
                         </div>
                     </div>

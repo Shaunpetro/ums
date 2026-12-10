@@ -266,3 +266,11 @@ All TODOs, deferred items, and known gaps live here. Never in code comments. Eac
 - **Owner:** Petro@ATG
 - **Scope:** 0.3.1
 - **Resolved:** 2026-12-09
+
+### DOC-061: Migrate from FileLu to IDrive e2 for S3 storage — RESOLVED
+
+- **Description:** FileLu free tier was 1 GB (not 100 GB as originally assumed). Current usage at 521 MB → 99% full → uploads failing with `StorageLimitExceeded`. 
+- **Resolution:** Migrated to IDrive e2 (10 GB free tier). Updated `FileLuSetupModal` to accept the new endpoint. Added `get_storage_quota` backend command to dynamically read the quota from `.env` (`UMS_STORAGE_QUOTA_GB=10`) instead of hardcoding 100 GB in `AppShell.tsx`.
+- **Blocking:** no
+- **Owner:** Petro@ATG
+- **Resolved:** 2026-12-09 (Stage 09b)
