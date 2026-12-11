@@ -2,7 +2,7 @@
 
 [package]
 name = "ums-app"
-version = "0.3.5"
+version = "0.3.6"
 description = "Ubuveil Management System"
 authors = ["Petro Malamule"]
 edition = "2021"
