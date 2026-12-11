@@ -3,7 +3,6 @@
 // single-instance enforcement, merge-on-write conflict resolution, and live pipelines.
 // Reliability v1 behavior is toggled via UMS_RELIABILITY_V1 env var (default: enabled).
 // Set UMS_RELIABILITY_V1=off in .env to roll back to 0.3.0 behavior at runtime.
-// Autentico admin token: runtime env var first, else the value embedded by build.rs (DOC-068).
 
 mod rbac;
 
@@ -83,7 +82,7 @@ fn format_s3_error<E: std::fmt::Debug>(e: E) -> String {
     if err_str.contains("IncompleteMessage") || err_str.contains("Connection reset") {
         return "Upload interrupted. The connection dropped mid-transfer.".to_string();
     }
-    
+
     // Account & Credential Errors
     if err_str.contains("StorageLimitExceeded") || err_str.contains("Not enough storage") {
         return "Cloud storage is full. Delete files or upgrade your plan.".to_string();
@@ -94,7 +93,7 @@ fn format_s3_error<E: std::fmt::Debug>(e: E) -> String {
     if err_str.contains("InvalidAccessKeyId") {
         return "Invalid Access Key. Please check your S3 credentials.".to_string();
     }
-    
+
     // File/Data Errors
     if err_str.contains("NoSuchKey") {
         return "File not found in cloud storage.".to_string();
@@ -104,12 +103,14 @@ fn format_s3_error<E: std::fmt::Debug>(e: E) -> String {
     "Cloud error. Check the app logs for technical details.".to_string()
 }
 
-// --- NEW: AUTENTICO ERROR FORMATTING ---
+// --- AUTENTICO ERROR FORMATTING ---
 fn format_auth_error(e: &reqwest::Error) -> String {
     if e.is_connect() {
         "Autentico server is offline or unreachable. Check the server PC and LAN connection.".to_string()
     } else if e.is_timeout() {
         "Autentico server is taking too long to respond (Timeout).".to_string()
+    } else if e.is_request() {
+        "Autentico request failed — malformed response or connection drop.".to_string()
     } else {
         format!("Auth connection failed: {}", e)
     }
@@ -240,9 +241,6 @@ fn check_download_allowed(state: &State<'_, AppState>) -> Result<(), String> {
 }
 
 // --- RELIABILITY V1 TOGGLE (env: UMS_RELIABILITY_V1) ---
-// Set UMS_RELIABILITY_V1=off in .env to roll back to 0.3.0 behavior at runtime.
-// Default (unset) = enabled = fixed behavior.
-// Only behavior changes are toggled. Budget charging (safety) is always on.
 
 fn reliability_v1_enabled() -> bool {
     match std::env::var("UMS_RELIABILITY_V1") {
@@ -262,9 +260,39 @@ fn build_http_client() -> reqwest::Client {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     } else {
-        // v0: no timeout (original behavior - can hang indefinitely on slow/down Autentico)
+        // v0: no timeout (original behavior — can hang indefinitely on slow/down Autentico)
         reqwest::Client::new()
     }
+}
+
+// --- ADMIN TOKEN HELPER (fixes the "no embedded token" bug) ---
+// Priority:
+//   1. Runtime env var (populated by dotenvy from .env — dev workflow)
+//   2. Compile-time embedded value (populated by CI env var — release workflow)
+// Returns Err with an actionable message if both are empty.
+fn get_admin_token() -> Result<String, String> {
+    // Try every plausible .env location from src-tauri/
+    let _ = dotenvy::from_filename("../../.env");  // ← project root (the actual file)
+    let _ = dotenvy::from_filename("../.env");     // ums-app/ (safety)
+    let _ = dotenvy::from_filename(".env");        // src-tauri/ (safety)
+
+    // 1. Runtime lookup first (dev builds)
+    if let Ok(v) = std::env::var("AUTENTICO_ADMIN_TOKEN") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    // 2. Compile-time embed fallback (release builds with CI secret)
+    if let Some(v) = option_env!("AUTENTICO_ADMIN_TOKEN") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    Err("AUTENTICO_ADMIN_TOKEN not configured. Dev: add to .env at project root. Release: set as CI secret before building.".to_string())
 }
 
 // --- BUDGET PERSISTENCE (DEC-061) ---
@@ -395,9 +423,8 @@ fn reserve_poll_budget_via_state(state: &State<'_, AppState>, bucket: ApiBucket)
     Ok(())
 }
 
-// --- S3 CLIENT ---
+// --- S3 CLIENT (with improved timeouts for WAN) ---
 
-// --- IMPROVED S3 CLIENT WITH LONGER TIMEOUTS ---
 async fn get_s3_client() -> Result<(Client, String), String> {
     let _ = dotenvy::from_filename("../../.env");
     let _ = dotenvy::from_filename("../.env");
@@ -409,12 +436,12 @@ async fn get_s3_client() -> Result<(Client, String), String> {
     let bucket = get_credential_or_env(KEYRING_BUCKET, "FILELU_BUCKET").unwrap_or_else(|_| "ums-prod".to_string());
 
     let creds = Credentials::new(access_key, secret_key, None, None, "ums-s3");
-    
-    // FIX: Increase S3 timeouts for WAN (IDrive e2) cold starts
+
+    // Increase S3 timeouts for WAN (IDrive e2) cold starts
     let timeout_config = aws_sdk_s3::config::timeout::TimeoutConfig::builder()
-        .connect_timeout(Duration::from_secs(15)) // Allow 15s to establish connection
-        .read_timeout(Duration::from_secs(60))    // Allow 60s to read/write data
-        .operation_timeout(Duration::from_secs(120)) // Allow 2 minutes for full upload
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .operation_timeout(Duration::from_secs(120))
         .build();
 
     let config = aws_sdk_s3::Config::builder()
@@ -425,12 +452,11 @@ async fn get_s3_client() -> Result<(Client, String), String> {
         .force_path_style(true)
         .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
         .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
-        .timeout_config(timeout_config) // <-- Apply the new timeouts
+        .timeout_config(timeout_config)
         .build();
 
     Ok((Client::from_conf(config), bucket))
 }
-
 
 // --- DEVTOOLS ---
 #[tauri::command]
@@ -617,7 +643,6 @@ async fn upload_local_file(
     local_file_path: String,
     s3_key: String,
 ) -> Result<(), String> {
-    // Budget: writes charge Active, spill to Reserve if exhausted (always on - safety)
     let charged = reserve_write_budget(&app, state, ApiBucket::Active, 1)?;
 
     let result = async {
@@ -677,7 +702,6 @@ async fn perform_initial_sync(
             }
         }
 
-        // v1: abort early if Active is Paused or worse (prevents 200-file burst on exhausted budget)
         if v1 {
             let state = app.state::<AppState>();
             let tracker = state.budget.lock().unwrap();
@@ -923,9 +947,6 @@ async fn flush_pending_json(app: tauri::AppHandle, state: State<'_, AppState>) {
     }
 }
 
-/// Unified upload queue flusher. Toggled by UMS_RELIABILITY_V1.
-/// v1 (default): snapshot → upload → remove-on-success. Failures stay queued.
-/// v0 (rollback): drain → upload. Failures are dropped (original 0.3.0 behavior).
 async fn flush_upload_queue(app: &tauri::AppHandle, state: &AppState, force: bool) {
     let v1 = reliability_v1_enabled();
 
@@ -939,9 +960,7 @@ async fn flush_upload_queue(app: &tauri::AppHandle, state: &AppState, force: boo
                 .collect()
         };
 
-        if to_attempt.is_empty() {
-            return;
-        }
+        if to_attempt.is_empty() { return; }
 
         let _ = app.emit(
             "sync-status",
@@ -964,7 +983,6 @@ async fn flush_upload_queue(app: &tauri::AppHandle, state: &AppState, force: boo
                     success += 1;
                 }
                 Err(_) => {
-                    // Stays in queue - retries next cycle
                     fail += 1;
                 }
             }
@@ -979,7 +997,7 @@ async fn flush_upload_queue(app: &tauri::AppHandle, state: &AppState, force: boo
             log(&format!("Upload queue: {} succeeded, {} deferred for retry", success, fail));
         }
     } else {
-        // v0: original drain-all behavior - failures silently dropped
+        // v0: original drain-all behavior — failures silently dropped
         let files: Vec<(String, PathBuf)> = {
             let mut guard = state.pending_uploads.lock().unwrap();
             if force {
@@ -1000,21 +1018,13 @@ async fn flush_upload_queue(app: &tauri::AppHandle, state: &AppState, force: boo
                 result
             }
         };
-        if files.is_empty() {
-            return;
-        }
+        if files.is_empty() { return; }
         let _ = app.emit(
             "sync-status",
             serde_json::json!({ "status": "flushing", "message": format!("Syncing {} files...", files.len()) }),
         );
         for (key, path) in files {
-            let _ = upload_local_file(
-                app.clone(),
-                state,
-                path.to_string_lossy().to_string(),
-                key,
-            )
-            .await;
+            let _ = upload_local_file(app.clone(), state, path.to_string_lossy().to_string(), key).await;
         }
         let _ = app.emit(
             "sync-status",
@@ -1229,7 +1239,6 @@ async fn send_it_alert(app: tauri::AppHandle, state: State<'_, AppState>, user_n
 }
 
 async fn poll_it_alerts_once(app: &tauri::AppHandle, org_id: &str) {
-    // Budget gate: skip if Active is Paused or worse
     {
         let state = app.state::<AppState>();
         if reserve_poll_budget(app, &state, ApiBucket::Active).is_err() {
@@ -1320,16 +1329,15 @@ async fn get_storage_usage(app: tauri::AppHandle, state: State<'_, AppState>) ->
 
 #[tauri::command]
 fn get_storage_quota() -> u64 {
-    // Reads from .env, defaults to 10 GB (IDrive e2 free tier)
     let _ = dotenvy::from_filename("../../.env");
     let _ = dotenvy::from_filename("../.env");
     let _ = dotenvy::from_filename(".env");
-    
+
     let gb: u64 = std::env::var("UMS_STORAGE_QUOTA_GB")
         .unwrap_or_else(|_| "10".to_string())
         .parse()
         .unwrap_or(10);
-        
+
     gb * 1024 * 1024 * 1024
 }
 
@@ -1404,8 +1412,6 @@ async fn upload_file(app: tauri::AppHandle, state: State<'_, AppState>, file_pat
     let safe_prefix = sanitize_prefix(&current_prefix);
     let file_name = Path::new(&file_path).file_name().and_then(|n| n.to_str()).ok_or("Invalid file name")?.to_string();
     let key = format!("{}{}", safe_prefix, file_name);
-    // Synchronous upload with budget check + error propagation (v1)
-    // Note: caller blocks until complete. Frontend should show progress indicator.
     upload_local_file(app, &state, file_path, key).await
 }
 
@@ -1580,26 +1586,6 @@ fn get_autentico_url() -> Result<String, String> {
     let _ = dotenvy::from_filename(".env");
     Ok(std::env::var("UMS_AUTENTICO_URL")
         .unwrap_or_else(|_| "http://192.168.0.195:8080".to_string()))
-}
-
-// --- AUTENTICO ADMIN TOKEN (DOC-068) ---
-// Installed builds run from Program Files where no .env exists, so the CWD-relative dotenvy
-// lookups find nothing. build.rs embeds the token at compile time as UMS_BUILD_ADMIN_TOKEN.
-// A runtime env var (dev .env loaded by dotenvy, or a manual override) still wins, so the
-// token can be rotated on a single PC without a rebuild. Returns (token, source label).
-fn resolve_admin_token() -> (String, &'static str) {
-    let _ = dotenvy::from_filename("../../.env");
-    let _ = dotenvy::from_filename("../.env");
-    let _ = dotenvy::from_filename(".env");
-    if let Ok(v) = std::env::var("AUTENTICO_ADMIN_TOKEN") {
-        if !v.trim().is_empty() {
-            return (v, "runtime environment");
-        }
-    }
-    match option_env!("UMS_BUILD_ADMIN_TOKEN") {
-        Some(v) if !v.trim().is_empty() => (v.to_string(), "embedded at build"),
-        _ => (String::new(), "none"),
-    }
 }
 
 fn get_last_validate_path(app: &tauri::AppHandle) -> PathBuf {
@@ -1918,30 +1904,38 @@ async fn write_tasks(app: tauri::AppHandle, state: State<'_, AppState>, org_id: 
 #[tauri::command]
 async fn fetch_autentico_users() -> Result<String, String> {
     let base_url = get_autentico_url()?;
-    let (admin_token, _source) = resolve_admin_token();
-    let token_empty = admin_token.trim().is_empty();
+    let admin_token = match get_admin_token() {
+        Ok(t) => t,
+        Err(e) => {
+            log(&format!("Auth roster config error: {}", e));
+            return Err(format!("Team roster unavailable: {}", e));
+        }
+    };
     let client = build_http_client();
-    
+
     let resp = client
         .get(format!("{}/api/v1/admin/users", base_url))
         .header("X-Autentico-Admin-Token", admin_token)
         .send().await
         .map_err(|e| {
             log(&format!("Auth Roster fetch failed: {:?}", e));
-            format_auth_error(&e) // <-- Use the new clear error
+            format_auth_error(&e)
         })?;
-        
+
     if !resp.status().is_success() {
         let status = resp.status();
-        let hint = if status.as_u16() == 401 && token_empty {
-            " (AUTENTICO_ADMIN_TOKEN missing - this build has no embedded token; rebuild with it in .env or the CI secret)"
-        } else if status.as_u16() == 401 {
-            " (AUTENTICO_ADMIN_TOKEN rejected - does it match the server?)"
+        let hint = if status.as_u16() == 401 {
+            " (token rejected by Autentico — regenerate via CLI or verify DB)"
+        } else if status.as_u16() == 403 {
+            " (token lacks permission for /admin/users)"
+        } else if status.as_u16() >= 500 {
+            " (Autentico server error — check its terminal/logs)"
         } else {
             ""
         };
         return Err(format!("Team roster unavailable: {}{}", status, hint));
     }
+
     resp.text().await.map_err(|e| e.to_string())
 }
 
@@ -2132,15 +2126,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_files, list_local_files, create_folder, delete_object, get_share_url, read_local_file_as_base64,
             cache_file_from_cloud, open_file_natively, clear_file_cache, upload_file, download_file, get_all_sync_configs,
-            save_sync_config, get_storage_usage, set_filelu_credentials, get_filelu_credentials_status,
+            save_sync_config, get_storage_usage, get_storage_quota, set_filelu_credentials, get_filelu_credentials_status,
             clear_filelu_credentials, start_sync_for_user, stop_sync_for_user, send_it_alert, open_local_folder,
             flush_pending_uploads, open_devtools,
             get_company_profile, save_company_profile, check_compliance_alerts, upload_compliance_doc,
             autentico_login, autentico_logout, autentico_validate, autentico_refresh, get_cached_user,
             read_tasks, write_tasks, fetch_autentico_users,
             read_calendar, write_calendar,
-            read_projects, write_projects,
-            get_storage_quota
+            read_projects, write_projects
         ])
         .setup(|app| {
             let _ = dotenvy::from_filename("../../.env");
@@ -2151,12 +2144,9 @@ pub fn run() {
                 "Reliability v1: {} (set UMS_RELIABILITY_V1=off in .env to roll back)",
                 if reliability_v1_enabled() { "ENABLED" } else { "DISABLED" }
             ));
-            // Diagnostic: is the admin token available, and from where?
-            let (admin_token, token_source) = resolve_admin_token();
-            if admin_token.trim().is_empty() {
-                log("Autentico admin token: MISSING - team roster will fail (no runtime env var, none embedded at build)");
-            } else {
-                log(&format!("Autentico admin token: LOADED ({})", token_source));
+            match get_admin_token() {
+                Ok(t) => log(&format!("Autentico admin token: LOADED ({} chars)", t.len())),
+                Err(e) => log(&format!("Autentico admin token: MISSING — {}", e)),
             }
 
             let loaded_budget = load_budget(app.handle());
@@ -2191,7 +2181,6 @@ pub fn run() {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     let state = flush_handle.state::<AppState>();
 
-                    // Re-queue dirty pipelines on cached-JWT boot
                     if let Ok(token) = get_credential(KEYRING_JWT) {
                         if !token.is_empty() {
                             if let Ok(claims) = verify_jwt(&token) {
@@ -2211,7 +2200,6 @@ pub fn run() {
                         flush_pending_json(flush_handle.clone(), flush_handle.state::<AppState>()).await;
                     }
 
-                    // Upload queue flush (v1 = preserve-on-fail, v0 = drain-all)
                     flush_upload_queue(&flush_handle, &state, false).await;
                 }
             });
@@ -2281,7 +2269,7 @@ pub fn run() {
                         ("projects.json", "projects/projects.json", "projects"),
                     ] {
                         if is_dirty(&poll_handle, &org_id, file_name) {
-                            log(&format!("Poller skipping {} - dirty flag present", file_name));
+                            log(&format!("Poller skipping {} — dirty flag present", file_name));
                             continue;
                         }
 
