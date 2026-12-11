@@ -1,0 +1,15 @@
+{
+  "version": "0.3.6",
+  "notes": "Automated release. See commits since previous tag for full changes.",
+  "pub_date": "2026-12-11T06:33:10.240Z",
+  "platforms": {
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTb3pSUGsxejh2NGdTSllZN3hxQUpWN1o2L2dDS1ZOdUt6UWdyejFSRXBmNWFYYUxVRGZOaHlYTWowSWQvWS9ZditxeHA5WVM4amFXWnp4cjRYTlV4dlk4VFBGRS9FVVFrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2OTcwNzg3CWZpbGU6VWJ1dmVpbCBNYW5hZ2VtZW50IFN5c3RlbV8wLjMuNl94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4zLjYKcWtiUlhnV3RFRDhxUHRoa2lhT2R4aWNGc0tBalpIamZRLzFoaUlHZUJOc0hFcVhXeXZKZHROemtYWmN0VUhYTk0xcDkxUmk1cm5Nejk1UVdKL3phRFE9PQo=",
+      "url": "https://github.com/Shaunpetro/ums/releases/download/app-v0.3.6/Ubuveil.Management.System_0.3.6_x64-setup.exe"
+    },
+    "windows-x86_64-nsis": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTb3pSUGsxejh2NGdTSllZN3hxQUpWN1o2L2dDS1ZOdUt6UWdyejFSRXBmNWFYYUxVRGZOaHlYTWowSWQvWS9ZditxeHA5WVM4amFXWnp4cjRYTlV4dlk4VFBGRS9FVVFrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2OTcwNzg3CWZpbGU6VWJ1dmVpbCBNYW5hZ2VtZW50IFN5c3RlbV8wLjMuNl94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4zLjYKcWtiUlhnV3RFRDhxUHRoa2lhT2R4aWNGc0tBalpIamZRLzFoaUlHZUJOc0hFcVhXeXZKZHROemtYWmN0VUhYTk0xcDkxUmk1cm5Nejk1UVdKL3phRFE9PQo=",
+      "url": "https://github.com/Shaunpetro/ums/releases/download/app-v0.3.6/Ubuveil.Management.System_0.3.6_x64-setup.exe"
+    }
+  }
+}
