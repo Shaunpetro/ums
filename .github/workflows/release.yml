@@ -50,6 +50,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # --- Inject secrets for compile-time embedding ---
+          AUTENTICO_ADMIN_TOKEN: ${{ secrets.AUTENTICO_ADMIN_TOKEN }}
+          UMS_AUTENTICO_URL: ${{ secrets.UMS_AUTENTICO_URL }}
+          FILELU_ACCESS_KEY: ${{ secrets.FILELU_ACCESS_KEY }}
+          FILELU_SECRET_KEY: ${{ secrets.FILELU_SECRET_KEY }}
+          FILELU_ENDPOINT: ${{ secrets.FILELU_ENDPOINT }}
+          FILELU_BUCKET: ${{ secrets.FILELU_BUCKET }}
         with:
           projectPath: ums-app
           tagName: ${{ github.ref_name }}
