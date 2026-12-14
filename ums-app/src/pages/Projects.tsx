@@ -1,5 +1,5 @@
 // Path: ums-app/src/pages/Projects.tsx
-// Purpose: Live Projects — Kanban + List, cross-module nav, CSV import, 30s undo-delete, keyboard-first, offline-tolerant.
+// Purpose: Live Projects — Kanban + List, cross-module nav, CSV import, recoverable delete with 30s undo, keyboard-first, offline-tolerant.
 
 import { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
@@ -29,6 +29,9 @@ interface Project {
     created_at: string;
     updated_at: string;
     archived: boolean;
+    deleted_at?: string;
+    deleted_by?: string;
+    restored_at?: string;
 }
 
 interface RosterUser { id: string; name: string; role: string; }
@@ -59,7 +62,6 @@ interface ParsedRow {
 
 interface PendingUndo {
     project: Project;
-    deletedTaskIds: Set<string>;
     timeoutId: ReturnType<typeof setTimeout>;
 }
 
@@ -120,6 +122,31 @@ function parseDelimitedLine(line: string, delimiter: string): string[] {
     result.push(current);
     return result.map(s => s.trim());
 }
+
+const normalise = (s: string): string => s.toLowerCase().split(/\s+/).filter(Boolean).join(' ');
+
+// cyrb53: small, stable string hash.
+const hashText = (text: string): string => {
+    let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+    for (let i = 0; i < text.length; i++) {
+        const c = text.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 2654435761);
+        h2 = Math.imul(h2 ^ c, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+};
+
+// The same spreadsheet row gets the same id on every PC, so two people importing
+// one file end up with one project, not two.
+const importId = (row: ParsedRow): string => 'prj-imp-' + hashText([
+    row.name, row.client_name, row.extras?.tracker_no, row.extras?.reference,
+    row.extras?.type, row.extras?.date_submitted, row.start_date,
+].map(v => normalise(v || '')).join('|'));
+
+// Imported records carry this stamp so that any real edit on any PC is newer.
+const IMPORT_STAMP = '1970-01-01T00:00:00.000Z';
 
 // ─────────────────────────────────────────────────────────────
 // Component
@@ -368,26 +395,17 @@ export default function Projects() {
 
         const linkedCountNow = tasksRef.current.filter(t => t.project_id === toDelete.id).length;
         const confirmMsg = linkedCountNow > 0
-            ? `Delete "${toDelete.name}" permanently?\n\n${linkedCountNow} linked task(s) will be unlinked (not deleted).`
-            : `Delete "${toDelete.name}" permanently?`;
+            ? `Delete "${toDelete.name}"?\n\nIt moves to the archive and can be restored. ${linkedCountNow} linked task(s) stay linked.`
+            : `Delete "${toDelete.name}"?\n\nIt moves to the archive and can be restored.`;
 
         askConfirmation(confirmMsg, async () => {
             // Read fresh state at confirm-click time, not modal-open time
-            const currentTasks = tasksRef.current;
-            const currentProjects = projectsRef.current;
-
-            const hasLinked = currentTasks.some(t => t.project_id === toDelete.id);
-            const deletedTaskIds = new Set(
-                currentTasks.filter(t => t.project_id === toDelete.id).map(t => t.id)
-            );
-
             const now = new Date().toISOString();
-            const updatedTasks = currentTasks.map(t =>
-                t.project_id === toDelete.id ? { ...t, project_id: null, updated_at: now } : t
-            );
-
-            if (hasLinked) await saveTasks(updatedTasks);
-            await saveProjects(currentProjects.filter(p => p.id !== toDelete.id));
+            await saveProjects(projectsRef.current.map(p =>
+                p.id === toDelete.id
+                    ? { ...p, archived: true, deleted_at: now, deleted_by: user.id, updated_at: now }
+                    : p
+            ));
 
             setSelectedProject(null);
             setEditProject(null);
@@ -400,45 +418,41 @@ export default function Projects() {
                 setPendingUndo(prev => (prev && prev.project.id === toDelete.id ? null : prev));
             }, 30_000);
 
-            setPendingUndo({ project: toDelete, deletedTaskIds, timeoutId });
+            setPendingUndo({ project: toDelete, timeoutId });
         }, 'Delete project?');
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [selectedProject, askConfirmation]);
+    }, [selectedProject, askConfirmation, user.id]);
 
-    // ── Undo (safe: only re-links still-orphaned tasks) ──
+    // ── Restore a deleted project ──
+    const restoreProject = async (id: string, archived: boolean) => {
+        const now = new Date().toISOString();
+        await saveProjects(projectsRef.current.map(p => {
+            if (p.id !== id) return p;
+            const { deleted_at: _at, deleted_by: _by, ...rest } = p;
+            return { ...rest, archived, restored_at: now, updated_at: now };
+        }));
+    };
+
     const handleUndoDelete = useCallback(async () => {
         const undo = pendingUndoRef.current;
         if (!undo) return;
         clearTimeout(undo.timeoutId);
-
-        // Guard: if the project already exists again (restored elsewhere), do nothing
-        const exists = projectsRef.current.some(p => p.id === undo.project.id);
-        if (exists) {
-            notify('Project already exists — nothing to restore', 'info');
-            setPendingUndo(null);
-            return;
-        }
-
-        // Restore the project
-        await saveProjects([undo.project, ...projectsRef.current]);
-
-        // Re-link ONLY tasks that were linked to this project at delete-time AND are still orphaned.
-        // Anything a peer/user did during the 30s window is preserved.
-        const restoredTasks = tasksRef.current.map(t => {
-            if (undo.deletedTaskIds.has(t.id) && t.project_id === null) {
-                return { ...t, project_id: undo.project.id, updated_at: new Date().toISOString() };
-            }
-            return t;
-        });
-        await saveTasks(restoredTasks);
-
+        await restoreProject(undo.project.id, undo.project.archived);
         setPendingUndo(null);
         notify('Delete undone', 'success');
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [notify]);
 
     // ── Archive toggle ──
     const handleArchiveToggle = useCallback(async () => {
         if (!selectedProject || !canEditProject(selectedProject)) return;
+        if (selectedProject.deleted_at) {
+            await restoreProject(selectedProject.id, false);
+            setSelectedProject(null);
+            setEditProject(null);
+            notify('Project restored', 'success');
+            return;
+        }
         const updated = projectsRef.current.map(p =>
             p.id === selectedProject.id ? { ...p, archived: !p.archived, updated_at: new Date().toISOString() } : p
         );
@@ -687,15 +701,24 @@ export default function Projects() {
         if (validRows.length === 0) return;
 
         const now = new Date().toISOString();
-        const existingNames = new Set(projectsRef.current.map(p => p.name.toLowerCase()));
+        const existingIds = new Set(projectsRef.current.map(p => p.id));
+        // Projects created by hand, or imported before stable ids, are matched on name and client.
+        const nameKeys = new Set(
+            projectsRef.current
+                .filter(p => !p.id.startsWith('prj-imp-'))
+                .map(p => `${normalise(p.name)}|${normalise(p.client_name)}`)
+        );
 
         const imported: Project[] = [];
         let skipped = 0;
         for (let i = 0; i < validRows.length; i++) {
             const row = validRows[i];
-            const nameLower = (row.name || '').toLowerCase();
-            if (existingNames.has(nameLower)) { skipped++; continue; }
-            existingNames.add(nameLower);
+            const id = importId(row);
+            if (existingIds.has(id) || nameKeys.has(`${normalise(row.name || '')}|${normalise(row.client_name || '')}`)) {
+                skipped++;
+                continue;
+            }
+            existingIds.add(id);
 
             let description = row.description || '';
             if (includeExtras && row.extras) {
@@ -711,7 +734,7 @@ export default function Projects() {
             }
 
             imported.push({
-                id: `prj-${Date.now()}-${i}`,
+                id,
                 name: row.name!,
                 description,
                 status: row.status || 'todo',
@@ -722,7 +745,7 @@ export default function Projects() {
                 target_end_date: row.target_end_date || null,
                 created_by: user.id,
                 created_at: now,
-                updated_at: now,
+                updated_at: IMPORT_STAMP,
                 archived: false,
             });
         }
@@ -993,7 +1016,7 @@ export default function Projects() {
                                                         <Draggable draggableId={project.id} index={index} key={project.id} isDragDisabled={!editable}>
                                                             {(provided) => (
                                                                 <div className="kanban-card" ref={provided.innerRef} {...provided.draggableProps} {...provided.dragHandleProps} onClick={() => { setSelectedProject(project); setEditProject(project); }} style={{ ...provided.draggableProps.style, borderLeft: project.priority === 'high' ? '3px solid var(--ubv-danger)' : project.priority === 'medium' ? '3px solid var(--ubv-warning)' : '3px solid var(--ubv-border)', cursor: editable ? 'grab' : 'not-allowed', opacity: project.status === 'done' ? 0.6 : editable ? 1 : 0.8, borderTop: overdue ? '1px solid var(--ubv-danger)' : undefined }}>
-                                                                    <h4 style={{ textDecoration: project.status === 'done' ? 'line-through' : 'none' }}>{project.name}</h4>
+                                                                    <h4 style={{ textDecoration: project.status === 'done' ? 'line-through' : 'none' }}>{project.name}{project.deleted_at && <span className="badge danger" style={{ fontSize: '9px', marginLeft: '6px' }}>Deleted</span>}</h4>
                                                                     {project.client_name && <div className="marker" style={{ fontSize: '11px', marginTop: '6px', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '4px' }}><Building2 size={10} /> {project.client_name}</div>}
                                                                     {progress && <div style={{ marginBottom: '8px' }}><div className="progress-bar" style={{ marginBottom: '4px' }}><div className="progress-fill" style={{ width: `${progress.percent}%` }}></div></div><span className="marker" style={{ fontSize: '10px' }}>{progress.done}/{progress.total} tasks ({progress.percent}%)</span></div>}
                                                                     <div className="kanban-footer">
@@ -1062,7 +1085,7 @@ export default function Projects() {
                                         onMouseEnter={e => (e.currentTarget as HTMLElement).style.background = 'rgba(128,128,128,0.04)'}
                                         onMouseLeave={e => (e.currentTarget as HTMLElement).style.background = 'transparent'}
                                     >
-                                        <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 500 }}>{project.name}</div>
+                                        <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 500 }}>{project.name}{project.deleted_at && <span className="badge danger" style={{ fontSize: '9px', marginLeft: '6px' }}>Deleted</span>}</div>
                                         <div className="marker" style={{ fontSize: '12px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{project.client_name || '—'}</div>
                                         <div>{getStatusBadge(project.status)}</div>
                                         <div><span className={`badge ${project.priority === 'high' ? 'danger' : project.priority === 'medium' ? 'warning' : 'success'}`}>{project.priority}</span></div>
@@ -1107,7 +1130,7 @@ export default function Projects() {
                 <div className="modal-overlay open" onClick={closeProjectModal} style={{ zIndex: 99999 }}>
                     <div className="modal-content glass-panel" onClick={e => e.stopPropagation()} style={{ maxWidth: '800px', width: '90vw' }}>
                         <div className="modal-header">
-                            <h2 className="modal-title">Project Details</h2>
+                            <h2 className="modal-title">Project Details{selectedProject.deleted_at && ` (deleted by ${getUserName(selectedProject.deleted_by || '')} on ${new Date(selectedProject.deleted_at).toLocaleDateString('en-ZA')})`}</h2>
                             <button className="modal-close" onClick={closeProjectModal}><X size={20} /></button>
                         </div>
 
@@ -1180,8 +1203,8 @@ export default function Projects() {
                             <div style={{ display: 'flex', gap: '8px' }}>
                                 {canEditProject(selectedProject) && (
                                     <>
-                                        <button className="outline-btn" onClick={handleArchiveToggle} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}><Archive size={16} /> {selectedProject.archived ? 'Unarchive' : 'Archive'}</button>
-                                        <button className="outline-btn" onClick={handleDelete} style={{ color: 'var(--ubv-danger)', borderColor: 'var(--ubv-danger)', display: 'flex', alignItems: 'center', gap: '6px' }}><Trash2 size={16} /> Delete</button>
+                                        <button className="outline-btn" onClick={handleArchiveToggle} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}><Archive size={16} /> {selectedProject.deleted_at ? 'Restore' : selectedProject.archived ? 'Unarchive' : 'Archive'}</button>
+                                        {!selectedProject.deleted_at && <button className="outline-btn" onClick={handleDelete} style={{ color: 'var(--ubv-danger)', borderColor: 'var(--ubv-danger)', display: 'flex', alignItems: 'center', gap: '6px' }}><Trash2 size={16} /> Delete</button>}
                                     </>
                                 )}
                             </div>

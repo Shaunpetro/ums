@@ -4,6 +4,7 @@
 // Reliability v1 behavior is toggled via UMS_RELIABILITY_V1 env var (default: enabled).
 // Set UMS_RELIABILITY_V1=off in .env to roll back to 0.3.0 behavior at runtime.
 
+mod merge;
 mod rbac;
 
 use aws_config::BehaviorVersion;
@@ -17,8 +18,9 @@ use chrono::{DateTime, Local, Utc};
 use keyring::Entry;
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
+use merge::merge_records;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -775,7 +777,7 @@ fn requeue_dirty_pipelines(app: &tauri::AppHandle, state: &AppState, org_id: &st
         let local_path = get_shared_json_path(app, org_id, file_name);
         if let Ok(json) = std::fs::read_to_string(&local_path) {
             if json.is_empty() { continue; }
-            state.pending_json_writes.lock().unwrap().insert(key, json);
+            state.pending_json_writes.lock().unwrap().entry(key).or_insert(json);
             queued += 1;
             log(&format!("Re-queued dirty pipeline: {}", file_name));
         }
@@ -786,79 +788,6 @@ fn requeue_dirty_pipelines(app: &tauri::AppHandle, state: &AppState, org_id: &st
 }
 
 // --- MERGE-ON-WRITE (DEC-065) ---
-
-fn merge_records(
-    local_json: &str,
-    remote_json: &str,
-    array_field: &str,
-    id_field: &str,
-    ts_field: &str,
-) -> String {
-    let mut local: serde_json::Value = match serde_json::from_str(local_json) {
-        Ok(v) => v,
-        Err(_) => return local_json.to_string(),
-    };
-    let remote: serde_json::Value = match serde_json::from_str(remote_json) {
-        Ok(v) => v,
-        Err(_) => return local_json.to_string(),
-    };
-
-    let local_arr = match local.get(array_field).and_then(|v| v.as_array()) {
-        Some(a) => a.clone(),
-        None => return local_json.to_string(),
-    };
-    let remote_arr = match remote.get(array_field).and_then(|v| v.as_array()) {
-        Some(a) => a.clone(),
-        None => return local_json.to_string(),
-    };
-
-    let mut local_by_id: HashMap<String, serde_json::Value> = HashMap::new();
-    for item in &local_arr {
-        if let Some(id) = item.get(id_field).and_then(|v| v.as_str()) {
-            local_by_id.insert(id.to_string(), item.clone());
-        }
-    }
-
-    let mut result: Vec<serde_json::Value> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
-
-    for remote_item in &remote_arr {
-        let remote_id = match remote_item.get(id_field).and_then(|v| v.as_str()) {
-            Some(id) => id.to_string(),
-            None => { result.push(remote_item.clone()); continue; }
-        };
-        seen_ids.insert(remote_id.clone());
-
-        match local_by_id.get(&remote_id) {
-            Some(local_item) => {
-                let local_ts = local_item.get(ts_field).and_then(|v| v.as_str()).unwrap_or("");
-                let remote_ts = remote_item.get(ts_field).and_then(|v| v.as_str()).unwrap_or("");
-                let chosen = if local_ts > remote_ts {
-                    local_item.clone()
-                } else if remote_ts > local_ts {
-                    remote_item.clone()
-                } else {
-                    local_item.clone()
-                };
-                result.push(chosen);
-            }
-            None => {
-                result.push(remote_item.clone());
-            }
-        }
-    }
-
-    for local_item in &local_arr {
-        if let Some(id) = local_item.get(id_field).and_then(|v| v.as_str()) {
-            if !seen_ids.contains(id) {
-                result.push(local_item.clone());
-            }
-        }
-    }
-
-    local[array_field] = serde_json::Value::Array(result);
-    serde_json::to_string(&local).unwrap_or_else(|_| local_json.to_string())
-}
 
 fn parse_key_to_org_file(key: &str) -> Option<(String, String)> {
     let parts: Vec<&str> = key.split('/').collect();
@@ -891,7 +820,7 @@ async fn flush_pending_json(app: tauri::AppHandle, state: State<'_, AppState>) {
         Ok(c) => c,
         Err(e) => {
             let mut queue = state.pending_json_writes.lock().unwrap();
-            for (k, v) in pending { queue.insert(k, v); }
+            for (k, v) in pending { queue.entry(k).or_insert(v); }
             log(&format!("Flush aborted (no client): {}", e));
             return;
         }
@@ -905,36 +834,37 @@ async fn flush_pending_json(app: tauri::AppHandle, state: State<'_, AppState>) {
             Err(e) => {
                 log(&format!("Flush deferred (budget): {} - {}", key, e));
                 let mut queue = state.pending_json_writes.lock().unwrap();
-                queue.insert(key, local_json);
+                queue.entry(key).or_insert(local_json);
                 continue;
             }
         };
 
-        let remote_json = match client.get_object().bucket(&bucket).key(&key).send().await {
-            Ok(resp) => {
-                let bytes = resp.body.collect().await.ok().map(|b| b.into_bytes());
-                bytes.and_then(|b| String::from_utf8(b.to_vec()).ok())
+        // Only a missing object may be written without merging. Any other failure
+        // re-queues, so a network error cannot overwrite the cloud copy.
+        let fetched: Result<Option<String>, String> =
+            match client.get_object().bucket(&bucket).key(&key).send().await {
+                Ok(resp) => match resp.body.collect().await {
+                    Ok(body) => String::from_utf8(body.into_bytes().to_vec())
+                        .map(Some)
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                },
+                Err(e) if e.as_service_error().is_some_and(|se| se.is_no_such_key()) => Ok(None),
+                Err(e) => Err(format_s3_error(e)),
+            };
+        let remote_json = match fetched {
+            Ok(r) => r,
+            Err(e) => {
+                log(&format!("Flush deferred (cloud read failed): {} - {}", key, e));
+                state.pending_json_writes.lock().unwrap().entry(key).or_insert(local_json);
+                continue;
             }
-            Err(e) if e.as_service_error().is_some_and(|se| se.is_no_such_key()) => None,
-            Err(_) => None,
         };
 
         let (array_field, ts_field) = merge_payload_for_key(&key);
-        let merged_raw = match &remote_json {
+        let merged = match &remote_json {
             Some(remote) => merge_records(&local_json, remote, array_field, "id", ts_field),
             None => local_json.clone(),
-        };
-
-        // Dedup projects before PUT to cloud, so duplicates that came from a peer device
-        // get collapsed at the moment of write.
-        let merged = if key.contains("/projects/") {
-            let (deduped, removed) = dedup_projects_json(&merged_raw);
-            if removed > 0 {
-                log(&format!("flush: deduped {} duplicate project(s) before PUT", removed));
-            }
-            deduped
-        } else {
-            merged_raw
         };
 
         let body = ByteStream::from(merged.clone().into_bytes());
@@ -942,18 +872,23 @@ async fn flush_pending_json(app: tauri::AppHandle, state: State<'_, AppState>) {
             Ok(resp) => {
                 let etag = resp.e_tag().unwrap_or_default().to_string();
                 if let Some((org_id, file_name)) = parse_key_to_org_file(&key) {
-                    let meta_path = get_json_meta_path(&app, &org_id, &file_name);
-                    let _ = std::fs::write(&meta_path, &etag);
-                    clear_dirty(&app, &org_id, &file_name);
+                    // write_* holds this lock while saving, so the check below cannot race it.
+                    let queue = state.pending_json_writes.lock().unwrap();
                     let local_path = get_shared_json_path(&app, &org_id, &file_name);
-                    let _ = std::fs::write(&local_path, &merged);
+                    let unchanged = !queue.contains_key(&key)
+                        && std::fs::read_to_string(&local_path).is_ok_and(|current| current == local_json);
+                    if unchanged {
+                        let _ = std::fs::write(&local_path, &merged);
+                        let _ = std::fs::write(get_json_meta_path(&app, &org_id, &file_name), &etag);
+                        clear_dirty(&app, &org_id, &file_name);
+                    }
                 }
                 log(&format!("Synced JSON: {} (charged: {:?}, etag: {})", key, charged_bucket, etag));
             }
             Err(e) => {
                 log(&format!("PUT failed: {} - {} - re-queued", key, format_s3_error(e)));
                 let mut queue = state.pending_json_writes.lock().unwrap();
-                queue.insert(key, local_json);
+                queue.entry(key).or_insert(local_json);
             }
         }
     }
@@ -1905,9 +1840,9 @@ async fn read_tasks(app: tauri::AppHandle, state: State<'_, AppState>, org_id: S
 #[tauri::command]
 async fn write_tasks(app: tauri::AppHandle, state: State<'_, AppState>, org_id: String, tasks_json: String) -> Result<(), String> {
     let local_path = get_shared_json_path(&app, &org_id, "tasks.json");
+    let mut queue = state.pending_json_writes.lock().unwrap();
     std::fs::write(&local_path, &tasks_json).map_err(|e| e.to_string())?;
     mark_dirty(&app, &org_id, "tasks.json");
-    let mut queue = state.pending_json_writes.lock().unwrap();
     queue.insert(format!("{}/shared/tasks/tasks.json", org_id), tasks_json);
     let _ = app.emit("sync-status", serde_json::json!({ "status": "pending", "message": "Task changes queued for sync." }));
     Ok(())
@@ -2024,9 +1959,9 @@ async fn read_calendar(app: tauri::AppHandle, state: State<'_, AppState>, org_id
 #[tauri::command]
 async fn write_calendar(app: tauri::AppHandle, state: State<'_, AppState>, org_id: String, calendar_json: String) -> Result<(), String> {
     let local_path = get_shared_json_path(&app, &org_id, "events.json");
+    let mut queue = state.pending_json_writes.lock().unwrap();
     std::fs::write(&local_path, &calendar_json).map_err(|e| e.to_string())?;
     mark_dirty(&app, &org_id, "events.json");
-    let mut queue = state.pending_json_writes.lock().unwrap();
     queue.insert(format!("{}/shared/calendar/events.json", org_id), calendar_json);
     let _ = app.emit("sync-status", serde_json::json!({ "status": "pending", "message": "Calendar changes queued for sync." }));
     Ok(())
@@ -2091,22 +2026,15 @@ async fn read_projects(app: tauri::AppHandle, state: State<'_, AppState>, org_id
         }
     }
 
-    // Dedup after fetch, before return. Removes duplicates that arrived via sync.
-    let (deduped_json, removed) = dedup_projects_json(&json);
-    if removed > 0 {
-        log(&format!("read_projects: deduped {} duplicate project(s)", removed));
-        let _ = std::fs::write(&local_path, &deduped_json);
-        mark_dirty(&app, &org_id, "projects.json");
-    }
-    Ok(deduped_json)
+    Ok(json)
 }
 
 #[tauri::command]
 async fn write_projects(app: tauri::AppHandle, state: State<'_, AppState>, org_id: String, projects_json: String) -> Result<(), String> {
     let local_path = get_shared_json_path(&app, &org_id, "projects.json");
+    let mut queue = state.pending_json_writes.lock().unwrap();
     std::fs::write(&local_path, &projects_json).map_err(|e| e.to_string())?;
     mark_dirty(&app, &org_id, "projects.json");
-    let mut queue = state.pending_json_writes.lock().unwrap();
     queue.insert(format!("{}/shared/projects/projects.json", org_id), projects_json);
     let _ = app.emit("sync-status", serde_json::json!({ "status": "pending", "message": "Project changes queued for sync." }));
     Ok(())
@@ -2338,16 +2266,7 @@ pub fn run() {
                         if is_dirty(&poll_handle, &org_id, file_name) { continue; }
 
                         let local_path = get_shared_json_path(&poll_handle, &org_id, file_name);
-                        let to_write = if file_name == "projects.json" {
-                            let (deduped, removed) = dedup_projects_json(&json);
-                            if removed > 0 {
-                                log(&format!("poller: deduped {} duplicate project(s) on download", removed));
-                            }
-                            deduped
-                        } else {
-                            json
-                        };
-                        if std::fs::write(&local_path, &to_write).is_ok() {
+                        if std::fs::write(&local_path, &json).is_ok() {
                             let _ = std::fs::write(&meta_path, &remote_etag);
                             let _ = poll_handle.emit("pipeline-updated", event);
                         }
@@ -2381,34 +2300,6 @@ pub fn run() {
                 }
             });
 
-            // Startup dedup: catches duplicates in local cache from a prior session.
-            // Runs 10s after boot so auth + initial fetch settle first.
-            let dedup_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                let token = match get_credential(KEYRING_JWT) {
-                    Ok(t) if !t.is_empty() => t,
-                    _ => return,
-                };
-                let user = match verify_jwt(&token).and_then(|c| translate_to_user(&c)) {
-                    Ok(u) => u,
-                    Err(_) => return,
-                };
-                let org_id = user.org.replace(" ", "_");
-                let local_path = get_shared_json_path(&dedup_handle, &org_id, "projects.json");
-                if let Ok(json) = std::fs::read_to_string(&local_path) {
-                    let (deduped, removed) = dedup_projects_json(&json);
-                    if removed > 0 {
-                        log(&format!("startup: deduped {} duplicate project(s) in cache", removed));
-                        let _ = std::fs::write(&local_path, &deduped);
-                        let state = dedup_handle.state::<AppState>();
-                        let key = format!("{}/shared/projects/projects.json", org_id);
-                        state.pending_json_writes.lock().unwrap().insert(key, deduped);
-                        mark_dirty(&dedup_handle, &org_id, "projects.json");
-                    }
-                }
-            });
-
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -2416,60 +2307,4 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
-}
-
-// --- PROJECT DEDUPLICATION (fixes duplicate-on-sync bug) ---
-// Composite key: normalized name + "|" + normalized client_name.
-// When two records share a key, keeps the one with newer updated_at.
-// If timestamps tie, prefers the non-archived one. Returns (deduped_json, removed_count).
-fn dedup_projects_json(json: &str) -> (String, u32) {
-    let mut data: serde_json::Value = match serde_json::from_str(json) {
-        Ok(v) => v,
-        Err(_) => return (json.to_string(), 0),
-    };
-
-    let projects = match data.get("projects").and_then(|v| v.as_array()) {
-        Some(arr) => arr.clone(),
-        None => return (json.to_string(), 0),
-    };
-
-    let original_count = projects.len();
-
-    let normalize = |s: &str| -> String {
-        s.to_lowercase()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-
-    let mut by_key: HashMap<String, serde_json::Value> = HashMap::new();
-
-    for proj in projects {
-        let name = proj.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let client = proj.get("client_name").and_then(|v| v.as_str()).unwrap_or("");
-        let key = format!("{}|{}", normalize(name), normalize(client));
-
-        match by_key.get(&key) {
-            None => { by_key.insert(key, proj); }
-            Some(existing) => {
-                let existing_updated = existing.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
-                let new_updated = proj.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
-                let existing_archived = existing.get("archived").and_then(|v| v.as_bool()).unwrap_or(false);
-                let new_archived = proj.get("archived").and_then(|v| v.as_bool()).unwrap_or(false);
-
-                let new_wins = new_updated > existing_updated
-                    || (new_updated == existing_updated && existing_archived && !new_archived);
-
-                if new_wins {
-                    by_key.insert(key, proj);
-                }
-            }
-        }
-    }
-
-    let deduped: Vec<serde_json::Value> = by_key.into_values().collect();
-    let removed = original_count.saturating_sub(deduped.len()) as u32;
-
-    data["projects"] = serde_json::Value::Array(deduped);
-    (serde_json::to_string(&data).unwrap_or_else(|_| json.to_string()), removed)
 }

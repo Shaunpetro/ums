@@ -1,7 +1,7 @@
 # Documentation Debt Register
 
 Path: docs/backlog/BACKLOG.md
-Last updated: 2026-12-08
+Last updated: 2026-12-14
 Rule: 18
 
 All TODOs, deferred items, and known gaps live here. Never in code comments. Each entry has ID, description, blocking-status, owner.
@@ -274,3 +274,77 @@ All TODOs, deferred items, and known gaps live here. Never in code comments. Eac
 - **Blocking:** no
 - **Owner:** Petro@ATG
 - **Resolved:** 2026-12-09 (Stage 09b)
+
+### DOC-062: Rotate and remove credentials
+
+- **Description:** All storage, signing and admin credentials must be rotated, removed from tracked files and history, and no longer built into the installer. Locations are held by the owner.
+- **Blocking:** yes
+- **Owner:** Petro@ATG
+- **Date added:** 2026-12-14
+
+### DOC-063: Deleted records come back after sync
+
+- **Description:** merge_records adds the remote copy of a locally deleted record. Affects every pipeline using the merge. See PROJECTS-UNIFIED.md Phase 1.
+- **Update 2026-12-14:** Fixed for projects in 0.3.8 (soft delete), pending Windows test. Tasks and calendar not changed.
+- **Blocking:** yes
+- **Owner:** Petro@ATG
+- **Date added:** 2026-12-14
+
+### DOC-064: Project dedup destroys distinct records
+
+- **Description:** dedup_projects_json keeps one record per name and client, and reorders the list on every read. Remove all four calls.
+- **Update 2026-12-14:** Fixed in 0.3.8, pending Windows test.
+- **Blocking:** yes
+- **Owner:** Petro@ATG
+- **Date added:** 2026-12-14
+
+### DOC-065: Flush can overwrite newer data
+
+- **Description:** A failed GET still leads to PUT; an edit made during a flush can be overwritten and lose its dirty flag; concurrent PUTs are last-writer-wins.
+- **Update 2026-12-14:** Failed GET and edit-during-flush fixed in 0.3.8. Concurrent PUTs remain.
+- **Blocking:** yes
+- **Owner:** Petro@ATG
+- **Date added:** 2026-12-14
+
+### DOC-066: Token is not refreshed while valid
+
+- **Description:** AuthContext only calls autentico_refresh when no cached user exists, so sessions end after 30 days and need the office network.
+- **Blocking:** no
+- **Owner:** Petro@ATG
+- **Date added:** 2026-12-14
+
+### DOC-067: No automated tests
+
+- **Description:** No Rust or TypeScript tests found, and CI runs only the TypeScript check before release.
+- **Update 2026-12-14:** 5 merge tests added in 0.3.8. Flush and UI have no committed tests.
+- **Blocking:** yes
+- **Owner:** Petro@ATG
+- **Date added:** 2026-12-14
+
+### DOC-068: Recover records removed by dedup
+
+- **Description:** Back up cloud and local projects.json on every PC and compare with the imported CSV files before the hotfix ships.
+- **Blocking:** yes
+- **Owner:** Petro@ATG
+- **Date added:** 2026-12-14
+
+### DOC-069: Restricted visibility would leak through tasks and calendar
+
+- **Description:** Tasks and calendar files are readable by everyone. Restricted records cannot be offered until these move behind the API.
+- **Blocking:** yes
+- **Owner:** Petro@ATG
+- **Date added:** 2026-12-14
+
+### DOC-070: Autentico must push users and revocations to the API
+
+- **Description:** Needed by the proposed DEC-066. Requires a change in the Autentico repository.
+- **Blocking:** no
+- **Owner:** Petro@ATG
+- **Date added:** 2026-12-14
+
+### DOC-071: Decision log and references are inconsistent
+
+- **Description:** Most headings from DEC-001 to DEC-048, plus DEC-061 and 061a, appear more than once. PROJECTS-DESIGN.md (DOC-024) is not in docs/architecture. project.sop.json says stage 06.
+- **Blocking:** no
+- **Owner:** Petro@ATG
+- **Date added:** 2026-12-14
