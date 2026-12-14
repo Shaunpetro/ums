@@ -920,9 +920,21 @@ async fn flush_pending_json(app: tauri::AppHandle, state: State<'_, AppState>) {
         };
 
         let (array_field, ts_field) = merge_payload_for_key(&key);
-        let merged = match &remote_json {
+        let merged_raw = match &remote_json {
             Some(remote) => merge_records(&local_json, remote, array_field, "id", ts_field),
             None => local_json.clone(),
+        };
+
+        // Dedup projects before PUT to cloud, so duplicates that came from a peer device
+        // get collapsed at the moment of write.
+        let merged = if key.contains("/projects/") {
+            let (deduped, removed) = dedup_projects_json(&merged_raw);
+            if removed > 0 {
+                log(&format!("flush: deduped {} duplicate project(s) before PUT", removed));
+            }
+            deduped
+        } else {
+            merged_raw
         };
 
         let body = ByteStream::from(merged.clone().into_bytes());
@@ -2078,7 +2090,15 @@ async fn read_projects(app: tauri::AppHandle, state: State<'_, AppState>, org_id
             Err(e) => return Err(format_s3_error(e)),
         }
     }
-    Ok(json)
+
+    // Dedup after fetch, before return. Removes duplicates that arrived via sync.
+    let (deduped_json, removed) = dedup_projects_json(&json);
+    if removed > 0 {
+        log(&format!("read_projects: deduped {} duplicate project(s)", removed));
+        let _ = std::fs::write(&local_path, &deduped_json);
+        mark_dirty(&app, &org_id, "projects.json");
+    }
+    Ok(deduped_json)
 }
 
 #[tauri::command]
@@ -2092,7 +2112,6 @@ async fn write_projects(app: tauri::AppHandle, state: State<'_, AppState>, org_i
     Ok(())
 }
 
-// --- RUN ---
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -2319,7 +2338,16 @@ pub fn run() {
                         if is_dirty(&poll_handle, &org_id, file_name) { continue; }
 
                         let local_path = get_shared_json_path(&poll_handle, &org_id, file_name);
-                        if std::fs::write(&local_path, &json).is_ok() {
+                        let to_write = if file_name == "projects.json" {
+                            let (deduped, removed) = dedup_projects_json(&json);
+                            if removed > 0 {
+                                log(&format!("poller: deduped {} duplicate project(s) on download", removed));
+                            }
+                            deduped
+                        } else {
+                            json
+                        };
+                        if std::fs::write(&local_path, &to_write).is_ok() {
                             let _ = std::fs::write(&meta_path, &remote_etag);
                             let _ = poll_handle.emit("pipeline-updated", event);
                         }
@@ -2353,6 +2381,34 @@ pub fn run() {
                 }
             });
 
+            // Startup dedup: catches duplicates in local cache from a prior session.
+            // Runs 10s after boot so auth + initial fetch settle first.
+            let dedup_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let token = match get_credential(KEYRING_JWT) {
+                    Ok(t) if !t.is_empty() => t,
+                    _ => return,
+                };
+                let user = match verify_jwt(&token).and_then(|c| translate_to_user(&c)) {
+                    Ok(u) => u,
+                    Err(_) => return,
+                };
+                let org_id = user.org.replace(" ", "_");
+                let local_path = get_shared_json_path(&dedup_handle, &org_id, "projects.json");
+                if let Ok(json) = std::fs::read_to_string(&local_path) {
+                    let (deduped, removed) = dedup_projects_json(&json);
+                    if removed > 0 {
+                        log(&format!("startup: deduped {} duplicate project(s) in cache", removed));
+                        let _ = std::fs::write(&local_path, &deduped);
+                        let state = dedup_handle.state::<AppState>();
+                        let key = format!("{}/shared/projects/projects.json", org_id);
+                        state.pending_json_writes.lock().unwrap().insert(key, deduped);
+                        mark_dirty(&dedup_handle, &org_id, "projects.json");
+                    }
+                }
+            });
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -2360,4 +2416,60 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+// --- PROJECT DEDUPLICATION (fixes duplicate-on-sync bug) ---
+// Composite key: normalized name + "|" + normalized client_name.
+// When two records share a key, keeps the one with newer updated_at.
+// If timestamps tie, prefers the non-archived one. Returns (deduped_json, removed_count).
+fn dedup_projects_json(json: &str) -> (String, u32) {
+    let mut data: serde_json::Value = match serde_json::from_str(json) {
+        Ok(v) => v,
+        Err(_) => return (json.to_string(), 0),
+    };
+
+    let projects = match data.get("projects").and_then(|v| v.as_array()) {
+        Some(arr) => arr.clone(),
+        None => return (json.to_string(), 0),
+    };
+
+    let original_count = projects.len();
+
+    let normalize = |s: &str| -> String {
+        s.to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    let mut by_key: HashMap<String, serde_json::Value> = HashMap::new();
+
+    for proj in projects {
+        let name = proj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let client = proj.get("client_name").and_then(|v| v.as_str()).unwrap_or("");
+        let key = format!("{}|{}", normalize(name), normalize(client));
+
+        match by_key.get(&key) {
+            None => { by_key.insert(key, proj); }
+            Some(existing) => {
+                let existing_updated = existing.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
+                let new_updated = proj.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
+                let existing_archived = existing.get("archived").and_then(|v| v.as_bool()).unwrap_or(false);
+                let new_archived = proj.get("archived").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                let new_wins = new_updated > existing_updated
+                    || (new_updated == existing_updated && existing_archived && !new_archived);
+
+                if new_wins {
+                    by_key.insert(key, proj);
+                }
+            }
+        }
+    }
+
+    let deduped: Vec<serde_json::Value> = by_key.into_values().collect();
+    let removed = original_count.saturating_sub(deduped.len()) as u32;
+
+    data["projects"] = serde_json::Value::Array(deduped);
+    (serde_json::to_string(&data).unwrap_or_else(|_| json.to_string()), removed)
 }
