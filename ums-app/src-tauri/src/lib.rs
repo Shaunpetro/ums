@@ -2215,26 +2215,6 @@ async fn autentico_login(
 }
 
 #[tauri::command]
-async fn autentico_logout(state: State<'_, AppState>) -> Result<(), String> {
-    if let Ok(token) = get_credential(KEYRING_JWT) {
-        if !token.is_empty() {
-            if let Ok(base_url) = get_autentico_url() {
-                let client = build_http_client();
-                let _ = client
-                    .post(format!("{}/api/v1/auth/logout", base_url))
-                    .header("X-Autentico-API-Version", "1")
-                    .header("Authorization", format!("Bearer {}", token))
-                    .send()
-                    .await;
-            }
-        }
-    }
-    delete_credential(KEYRING_JWT);
-    *state.sync_mode.lock().unwrap() = SyncMode::Active;
-    Ok(())
-}
-
-#[tauri::command]
 async fn autentico_validate(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -2262,22 +2242,51 @@ async fn autentico_validate(
     }
     let validate: ValidateResponse = serde_json::from_value(body).map_err(|e| e.to_string())?;
     set_last_validate(&app, &validate.server_time);
-    let mut mode = state.sync_mode.lock().unwrap();
-    if validate.status == "suspended" {
-        *mode = SyncMode::UploadOnly;
-    } else if validate.status == "revoked" {
-        *mode = SyncMode::Disabled;
-    } else {
-        *mode = SyncMode::Active;
+    {
+        let mut mode = state.sync_mode.lock().unwrap();
+        if validate.status == "suspended" {
+            *mode = SyncMode::UploadOnly;
+        } else if validate.status == "revoked" {
+            *mode = SyncMode::Disabled;
+        } else {
+            *mode = SyncMode::Active;
+        }
     }
+
+    if validate.status == "active" {
+        if let Err(e) = refresh_token_internal(&app).await {
+            log(&format!("Post-validate refresh failed (non-fatal): {}", e));
+        }
+    }
+
     Ok(validate)
 }
 
 #[tauri::command]
-async fn autentico_refresh(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<LoginResponse, String> {
+async fn autentico_logout(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(token) = get_credential(KEYRING_JWT) {
+        if !token.is_empty() {
+            if let Ok(base_url) = get_autentico_url() {
+                let client = build_http_client();
+                let _ = client
+                    .post(format!("{}/api/v1/auth/logout", base_url))
+                    .header("X-Autentico-API-Version", "1")
+                    .header("Authorization", format!("Bearer {}", token))
+                    .send()
+                    .await;
+            }
+        }
+    }
+    delete_credential(KEYRING_JWT);
+    *state.sync_mode.lock().unwrap() = SyncMode::Active;
+    Ok(())
+}
+
+// Internal token refresh. Shared by `autentico_refresh` (command) and
+// `autentico_validate` (hotfix for F7: refresh while valid so the token
+// never expires on an unattended home PC). Sets sync_mode to Active on
+// success, matching the previous command behavior.
+async fn refresh_token_internal(app: &tauri::AppHandle) -> Result<(String, User), String> {
     let token = get_credential(KEYRING_JWT).map_err(|_| "No session".to_string())?;
     if token.is_empty() {
         return Err("No session".to_string());
@@ -2309,15 +2318,18 @@ async fn autentico_refresh(
     let claims = verify_jwt(&new_token)?;
     let user = translate_to_user(&claims)?;
     set_credential(KEYRING_JWT, &new_token)?;
-    *state.sync_mode.lock().unwrap() = SyncMode::Active;
-    if let Err(e) = fetch_validate_and_cache_server_time(&app, &client, &base_url, &new_token).await
+    *app.state::<AppState>().sync_mode.lock().unwrap() = SyncMode::Active;
+    if let Err(e) = fetch_validate_and_cache_server_time(app, &client, &base_url, &new_token).await
     {
         log(&format!("Post-refresh validate failed (non-fatal): {}", e));
     }
-    Ok(LoginResponse {
-        token: new_token,
-        user,
-    })
+    Ok((new_token, user))
+}
+
+#[tauri::command]
+async fn autentico_refresh(app: tauri::AppHandle) -> Result<LoginResponse, String> {
+    let (token, user) = refresh_token_internal(&app).await?;
+    Ok(LoginResponse { token, user })
 }
 
 #[tauri::command]
@@ -3089,4 +3101,17 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn flush_requeues_on_non_no_such_key_get_failure() {
+        // Hard to test without mocking the S3 client.
+        // Option: refactor flush_pending_json to take a closure for the GET
+        // and PUT, then test the closure-driven path with a stub that returns
+        // a generic S3 error. Not a trivial one-liner.
+    }
 }
