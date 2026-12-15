@@ -19,7 +19,11 @@ fn merge_one(local: &Value, remote: &Value, ts_field: &str) -> Value {
         local.clone()
     };
 
-    let deleted_side = if text(local, "deleted_at") >= text(remote, "deleted_at") { local } else { remote };
+    let deleted_side = if text(local, "deleted_at") >= text(remote, "deleted_at") {
+        local
+    } else {
+        remote
+    };
     let deleted_at = text(deleted_side, "deleted_at");
     let restored_at = text(local, "restored_at").max(text(remote, "restored_at"));
 
@@ -34,7 +38,10 @@ fn merge_one(local: &Value, remote: &Value, ts_field: &str) -> Value {
         }
         if deleted_at > restored_at {
             obj.insert("deleted_at".into(), Value::from(deleted_at));
-            obj.insert("deleted_by".into(), Value::from(text(deleted_side, "deleted_by")));
+            obj.insert(
+                "deleted_by".into(),
+                Value::from(text(deleted_side, "deleted_by")),
+            );
             obj.insert("archived".into(), Value::from(true));
         } else if obj.remove("deleted_at").is_some() {
             obj.remove("deleted_by");
@@ -111,7 +118,8 @@ mod tests {
     fn run(local: Value, remote: Value) -> Vec<Value> {
         let l = json!({ "schema_version": 1, "projects": local }).to_string();
         let r = json!({ "schema_version": 1, "projects": remote }).to_string();
-        let out: Value = serde_json::from_str(&merge_records(&l, &r, "projects", "id", "updated_at")).unwrap();
+        let out: Value =
+            serde_json::from_str(&merge_records(&l, &r, "projects", "id", "updated_at")).unwrap();
         out["projects"].as_array().unwrap().clone()
     }
 
@@ -133,8 +141,14 @@ mod tests {
     #[test]
     fn delete_survives_a_later_edit_and_keeps_the_edit() {
         for out in [
-            run(json!([deleted("a", "2")]), json!([live("a", "Edited", "3")])),
-            run(json!([live("a", "Edited", "3")]), json!([deleted("a", "2")])),
+            run(
+                json!([deleted("a", "2")]),
+                json!([live("a", "Edited", "3")]),
+            ),
+            run(
+                json!([live("a", "Edited", "3")]),
+                json!([deleted("a", "2")]),
+            ),
         ] {
             assert_eq!(out[0]["name"], "Edited");
             assert_eq!(out[0]["deleted_at"], "2");
@@ -164,7 +178,10 @@ mod tests {
 
     #[test]
     fn newest_edit_wins_and_other_records_are_untouched() {
-        let out = run(json!([live("a", "Old", "1")]), json!([live("a", "New", "2")]));
+        let out = run(
+            json!([live("a", "Old", "1")]),
+            json!([live("a", "New", "2")]),
+        );
         assert_eq!(out, vec![live("a", "New", "2")]);
     }
 }
