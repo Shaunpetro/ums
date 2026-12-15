@@ -16,9 +16,9 @@ use aws_sdk_s3::Client;
 use base64::{engine::general_purpose, Engine as _};
 use chrono::{DateTime, Local, Utc};
 use keyring::Entry;
+use merge::merge_records;
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use merge::merge_records;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -50,11 +50,15 @@ fn keyring_entry(name: &str) -> Result<Entry, String> {
 }
 
 fn get_credential(name: &str) -> Result<String, String> {
-    keyring_entry(name)?.get_password().map_err(|e| format!("Keyring get '{}' failed: {}", name, e))
+    keyring_entry(name)?
+        .get_password()
+        .map_err(|e| format!("Keyring get '{}' failed: {}", name, e))
 }
 
 fn set_credential(name: &str, value: &str) -> Result<(), String> {
-    keyring_entry(name)?.set_password(value).map_err(|e| format!("Keyring set '{}' failed: {}", name, e))
+    keyring_entry(name)?
+        .set_password(value)
+        .map_err(|e| format!("Keyring set '{}' failed: {}", name, e))
 }
 
 fn delete_credential(name: &str) {
@@ -65,7 +69,9 @@ fn delete_credential(name: &str) {
 
 fn get_credential_or_env(keyring_name: &str, env_name: &str) -> Result<String, String> {
     if let Ok(v) = get_credential(keyring_name) {
-        if !v.is_empty() { return Ok(v); }
+        if !v.is_empty() {
+            return Ok(v);
+        }
     }
     std::env::var(env_name).map_err(|_| format!("Missing credential '{}'", keyring_name))
 }
@@ -108,7 +114,8 @@ fn format_s3_error<E: std::fmt::Debug>(e: E) -> String {
 // --- AUTENTICO ERROR FORMATTING ---
 fn format_auth_error(e: &reqwest::Error) -> String {
     if e.is_connect() {
-        "Autentico server is offline or unreachable. Check the server PC and LAN connection.".to_string()
+        "Autentico server is offline or unreachable. Check the server PC and LAN connection."
+            .to_string()
     } else if e.is_timeout() {
         "Autentico server is taking too long to respond (Timeout).".to_string()
     } else if e.is_request() {
@@ -190,17 +197,31 @@ impl BudgetTracker {
 
     fn level_for(current: u32, max: u32) -> BudgetLevel {
         let pct = (current as f64 / max as f64) * 100.0;
-        if pct >= 100.0 { BudgetLevel::Blocked }
-        else if pct >= 95.0 { BudgetLevel::LocalOnly }
-        else if pct >= 85.0 { BudgetLevel::Paused }
-        else if pct >= 70.0 { BudgetLevel::Slowed }
-        else { BudgetLevel::Normal }
+        if pct >= 100.0 {
+            BudgetLevel::Blocked
+        } else if pct >= 95.0 {
+            BudgetLevel::LocalOnly
+        } else if pct >= 85.0 {
+            BudgetLevel::Paused
+        } else if pct >= 70.0 {
+            BudgetLevel::Slowed
+        } else {
+            BudgetLevel::Normal
+        }
     }
 
-    fn active_level(&self) -> BudgetLevel { Self::level_for(self.active, BUDGET_ACTIVE_MAX) }
-    fn tenders_level(&self) -> BudgetLevel { Self::level_for(self.tenders, BUDGET_TENDERS_MAX) }
-    fn invoicing_level(&self) -> BudgetLevel { Self::level_for(self.invoicing, BUDGET_INVOICING_MAX) }
-    fn reserve_level(&self) -> BudgetLevel { Self::level_for(self.reserve, BUDGET_RESERVE_MAX) }
+    fn active_level(&self) -> BudgetLevel {
+        Self::level_for(self.active, BUDGET_ACTIVE_MAX)
+    }
+    fn tenders_level(&self) -> BudgetLevel {
+        Self::level_for(self.tenders, BUDGET_TENDERS_MAX)
+    }
+    fn invoicing_level(&self) -> BudgetLevel {
+        Self::level_for(self.invoicing, BUDGET_INVOICING_MAX)
+    }
+    fn reserve_level(&self) -> BudgetLevel {
+        Self::level_for(self.reserve, BUDGET_RESERVE_MAX)
+    }
 
     fn level_of(&self, bucket: ApiBucket) -> BudgetLevel {
         match bucket {
@@ -274,9 +295,9 @@ fn build_http_client() -> reqwest::Client {
 // Returns Err with an actionable message if both are empty.
 fn get_admin_token() -> Result<String, String> {
     // Try every plausible .env location from src-tauri/
-    let _ = dotenvy::from_filename("../../.env");  // ← project root (the actual file)
-    let _ = dotenvy::from_filename("../.env");     // ums-app/ (safety)
-    let _ = dotenvy::from_filename(".env");        // src-tauri/ (safety)
+    let _ = dotenvy::from_filename("../../.env"); // ← project root (the actual file)
+    let _ = dotenvy::from_filename("../.env"); // ums-app/ (safety)
+    let _ = dotenvy::from_filename(".env"); // src-tauri/ (safety)
 
     // 1. Runtime lookup first (dev builds)
     if let Ok(v) = std::env::var("AUTENTICO_ADMIN_TOKEN") {
@@ -300,7 +321,10 @@ fn get_admin_token() -> Result<String, String> {
 // --- BUDGET PERSISTENCE (DEC-061) ---
 
 fn get_budget_path(app: &tauri::AppHandle) -> PathBuf {
-    let mut path = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut path = app
+        .path()
+        .app_config_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
     path.push("api_budget.json");
     path
 }
@@ -313,7 +337,10 @@ fn load_budget(app: &tauri::AppHandle) -> BudgetTracker {
             if tracker.date == today {
                 return tracker;
             }
-            log(&format!("Budget date rolled from {} to {}", tracker.date, today));
+            log(&format!(
+                "Budget date rolled from {} to {}",
+                tracker.date, today
+            ));
         }
     }
     BudgetTracker::new_for_today()
@@ -321,7 +348,9 @@ fn load_budget(app: &tauri::AppHandle) -> BudgetTracker {
 
 fn save_budget(app: &tauri::AppHandle, tracker: &BudgetTracker) {
     let path = get_budget_path(app);
-    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     if let Ok(json) = serde_json::to_string(tracker) {
         let _ = std::fs::write(path, json);
     }
@@ -330,16 +359,23 @@ fn save_budget(app: &tauri::AppHandle, tracker: &BudgetTracker) {
 fn reset_budget_if_new_day(app: &tauri::AppHandle, tracker: &mut BudgetTracker) {
     let today = Local::now().format("%Y-%m-%d").to_string();
     if tracker.date != today {
-        log(&format!("Budget reset (was {}, now {})", tracker.date, today));
+        log(&format!(
+            "Budget reset (was {}, now {})",
+            tracker.date, today
+        ));
         *tracker = BudgetTracker::new_for_today();
         save_budget(app, tracker);
     }
 }
 
 fn bucket_for_key(key: &str) -> ApiBucket {
-    if key.contains("/tenders/") { ApiBucket::Tenders }
-    else if key.contains("/invoices/") { ApiBucket::Invoicing }
-    else { ApiBucket::Active }
+    if key.contains("/tenders/") {
+        ApiBucket::Tenders
+    } else if key.contains("/invoices/") {
+        ApiBucket::Invoicing
+    } else {
+        ApiBucket::Active
+    }
 }
 
 fn reserve_write_budget(
@@ -375,7 +411,10 @@ fn reserve_write_budget(
         return Ok(ApiBucket::Reserve);
     }
 
-    Err(format!("Budget exhausted for {:?} (Reserve also full)", bucket))
+    Err(format!(
+        "Budget exhausted for {:?} (Reserve also full)",
+        bucket
+    ))
 }
 
 fn reserve_poll_budget(
@@ -387,7 +426,10 @@ fn reserve_poll_budget(
     reset_budget_if_new_day(app, &mut tracker);
 
     let level = tracker.level_of(bucket);
-    if matches!(level, BudgetLevel::Paused | BudgetLevel::LocalOnly | BudgetLevel::Blocked) {
+    if matches!(
+        level,
+        BudgetLevel::Paused | BudgetLevel::LocalOnly | BudgetLevel::Blocked
+    ) {
         return Err(format!("Poll blocked at {:?}", level));
     }
 
@@ -410,10 +452,16 @@ fn check_read_allowed(state: &AppState, bucket: ApiBucket) -> Result<(), String>
     Ok(())
 }
 
-fn reserve_poll_budget_via_state(state: &State<'_, AppState>, bucket: ApiBucket) -> Result<(), String> {
+fn reserve_poll_budget_via_state(
+    state: &State<'_, AppState>,
+    bucket: ApiBucket,
+) -> Result<(), String> {
     let mut tracker = state.budget.lock().unwrap();
     let level = tracker.level_of(bucket);
-    if matches!(level, BudgetLevel::Paused | BudgetLevel::LocalOnly | BudgetLevel::Blocked) {
+    if matches!(
+        level,
+        BudgetLevel::Paused | BudgetLevel::LocalOnly | BudgetLevel::Blocked
+    ) {
         return Err(format!("Action blocked at {:?}", level));
     }
     match bucket {
@@ -434,8 +482,10 @@ async fn get_s3_client() -> Result<(Client, String), String> {
 
     let access_key = get_credential_or_env(KEYRING_ACCESS, "FILELU_ACCESS_KEY")?;
     let secret_key = get_credential_or_env(KEYRING_SECRET, "FILELU_SECRET_KEY")?;
-    let endpoint = get_credential_or_env(KEYRING_ENDPOINT, "FILELU_ENDPOINT").unwrap_or_else(|_| "https://eu.s5lu.com".to_string());
-    let bucket = get_credential_or_env(KEYRING_BUCKET, "FILELU_BUCKET").unwrap_or_else(|_| "ums-prod".to_string());
+    let endpoint = get_credential_or_env(KEYRING_ENDPOINT, "FILELU_ENDPOINT")
+        .unwrap_or_else(|_| "https://eu.s5lu.com".to_string());
+    let bucket = get_credential_or_env(KEYRING_BUCKET, "FILELU_BUCKET")
+        .unwrap_or_else(|_| "ums-prod".to_string());
 
     let creds = Credentials::new(access_key, secret_key, None, None, "ums-s3");
 
@@ -469,18 +519,35 @@ fn open_devtools(window: tauri::WebviewWindow) -> Result<(), String> {
 
 // --- FILELU CREDENTIALS ---
 #[tauri::command]
-async fn set_filelu_credentials(access_key: String, secret_key: String, endpoint: String, bucket: String) -> Result<(), String> {
+async fn set_filelu_credentials(
+    access_key: String,
+    secret_key: String,
+    endpoint: String,
+    bucket: String,
+) -> Result<(), String> {
     let current_access = get_credential(KEYRING_ACCESS).unwrap_or_default();
     let current_secret = get_credential(KEYRING_SECRET).unwrap_or_default();
-    let new_access = if access_key.trim().is_empty() { current_access } else { access_key.trim().to_string() };
-    let new_secret = if secret_key.trim().is_empty() { current_secret } else { secret_key.trim().to_string() };
+    let new_access = if access_key.trim().is_empty() {
+        current_access
+    } else {
+        access_key.trim().to_string()
+    };
+    let new_secret = if secret_key.trim().is_empty() {
+        current_secret
+    } else {
+        secret_key.trim().to_string()
+    };
     if new_access.is_empty() || new_secret.is_empty() {
         return Err("Access key and secret key are required for initial setup.".to_string());
     }
     set_credential(KEYRING_ACCESS, &new_access)?;
     set_credential(KEYRING_SECRET, &new_secret)?;
-    if !endpoint.trim().is_empty() { set_credential(KEYRING_ENDPOINT, endpoint.trim())?; }
-    if !bucket.trim().is_empty() { set_credential(KEYRING_BUCKET, bucket.trim())?; }
+    if !endpoint.trim().is_empty() {
+        set_credential(KEYRING_ENDPOINT, endpoint.trim())?;
+    }
+    if !bucket.trim().is_empty() {
+        set_credential(KEYRING_BUCKET, bucket.trim())?;
+    }
     log("FileLu credentials updated in keyring");
     Ok(())
 }
@@ -491,8 +558,10 @@ async fn get_filelu_credentials_status() -> Result<CredentialStatus, String> {
     let access_key_set = has(KEYRING_ACCESS);
     let secret_key_set = has(KEYRING_SECRET);
     Ok(CredentialStatus {
-        access_key_set, secret_key_set,
-        endpoint_set: has(KEYRING_ENDPOINT), bucket_set: has(KEYRING_BUCKET),
+        access_key_set,
+        secret_key_set,
+        endpoint_set: has(KEYRING_ENDPOINT),
+        bucket_set: has(KEYRING_BUCKET),
         all_set: access_key_set && secret_key_set,
     })
 }
@@ -508,7 +577,10 @@ async fn clear_filelu_credentials() -> Result<(), String> {
 
 // --- CONFIG ---
 fn get_config_path(app: &tauri::AppHandle) -> PathBuf {
-    let mut path = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut path = app
+        .path()
+        .app_config_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
     path.push("sync_configs.json");
     path
 }
@@ -517,14 +589,18 @@ fn get_config_path(app: &tauri::AppHandle) -> PathBuf {
 fn get_all_sync_configs(app: tauri::AppHandle) -> Vec<SyncConfig> {
     let path = get_config_path(&app);
     if let Ok(content) = std::fs::read_to_string(path) {
-        if let Ok(configs) = serde_json::from_str::<Vec<SyncConfig>>(&content) { return configs; }
+        if let Ok(configs) = serde_json::from_str::<Vec<SyncConfig>>(&content) {
+            return configs;
+        }
     }
     vec![]
 }
 
 fn write_all_sync_configs(app: &tauri::AppHandle, configs: &[SyncConfig]) -> Result<(), String> {
     let path = get_config_path(app);
-    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
     let json = serde_json::to_string_pretty(configs).map_err(|e| e.to_string())?;
     std::fs::write(path, json).map_err(|e| e.to_string())?;
     Ok(())
@@ -532,15 +608,26 @@ fn write_all_sync_configs(app: &tauri::AppHandle, configs: &[SyncConfig]) -> Res
 
 fn stop_watcher_for_prefix(state: &State<'_, AppState>, prefix: &str) {
     let mut guard = state.watchers.lock().unwrap();
-    if guard.remove(prefix).is_some() { log(&format!("Stopped watcher for prefix: {}", prefix)); }
+    if guard.remove(prefix).is_some() {
+        log(&format!("Stopped watcher for prefix: {}", prefix));
+    }
 }
 
 #[tauri::command]
-async fn save_sync_config(app: tauri::AppHandle, state: State<'_, AppState>, local_path: String, sync_target_prefix: String) -> Result<(), String> {
+async fn save_sync_config(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    local_path: String,
+    sync_target_prefix: String,
+) -> Result<(), String> {
     let safe_target = sanitize_prefix(&sync_target_prefix);
     let mut configs = get_all_sync_configs(app.clone());
     configs.retain(|c| c.sync_target_prefix != safe_target);
-    configs.push(SyncConfig { local_path: local_path.clone(), sync_target_prefix: safe_target.clone(), enabled: true });
+    configs.push(SyncConfig {
+        local_path: local_path.clone(),
+        sync_target_prefix: safe_target.clone(),
+        enabled: true,
+    });
     write_all_sync_configs(&app, &configs)?;
     stop_watcher_for_prefix(&state, &safe_target);
     start_watcher(app.clone(), state, local_path.clone(), safe_target.clone())?;
@@ -554,18 +641,36 @@ async fn save_sync_config(app: tauri::AppHandle, state: State<'_, AppState>, loc
 
 // --- WATCHER LIFECYCLE ---
 #[tauri::command]
-async fn start_sync_for_user(app: tauri::AppHandle, state: State<'_, AppState>, user_path: String) -> Result<bool, String> {
+async fn start_sync_for_user(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    user_path: String,
+) -> Result<bool, String> {
     let safe_target = sanitize_prefix(&user_path);
     let configs = get_all_sync_configs(app.clone());
-    let config = match configs.into_iter().find(|c| c.sync_target_prefix == safe_target && c.enabled) {
-        Some(c) => c, None => return Ok(false),
+    let config = match configs
+        .into_iter()
+        .find(|c| c.sync_target_prefix == safe_target && c.enabled)
+    {
+        Some(c) => c,
+        None => return Ok(false),
     };
     if !Path::new(&config.local_path).exists() {
         log(&format!("Local sync folder missing: {}", config.local_path));
         return Ok(false);
     }
-    { let guard = state.watchers.lock().unwrap(); if guard.contains_key(&safe_target) { return Ok(true); } }
-    start_watcher(app.clone(), state, config.local_path.clone(), safe_target.clone())?;
+    {
+        let guard = state.watchers.lock().unwrap();
+        if guard.contains_key(&safe_target) {
+            return Ok(true);
+        }
+    }
+    start_watcher(
+        app.clone(),
+        state,
+        config.local_path.clone(),
+        safe_target.clone(),
+    )?;
     let app_clone = app.clone();
     let local_path = config.local_path.clone();
     tauri::async_runtime::spawn(async move {
@@ -584,11 +689,17 @@ async fn stop_sync_for_user(state: State<'_, AppState>, user_path: String) -> Re
 // --- OPENER ---
 #[tauri::command]
 fn open_local_folder(path: String) -> Result<(), String> {
-    tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| format!("Failed to open folder: {}", e))
+    tauri_plugin_opener::open_path(&path, None::<&str>)
+        .map_err(|e| format!("Failed to open folder: {}", e))
 }
 
 // --- WATCHER ---
-fn start_watcher(app: tauri::AppHandle, state: State<'_, AppState>, path_str: String, target_prefix: String) -> Result<(), String> {
+fn start_watcher(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path_str: String,
+    target_prefix: String,
+) -> Result<(), String> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<notify::Event>();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(event) = res {
@@ -596,9 +707,15 @@ fn start_watcher(app: tauri::AppHandle, state: State<'_, AppState>, path_str: St
                 let _ = tx.send(event);
             }
         }
-    }).map_err(|e| e.to_string())?;
-    watcher.watch(Path::new(&path_str), RecursiveMode::Recursive).map_err(|e| format!("Failed to watch folder: {}", e))?;
-    { let mut guard = state.watchers.lock().unwrap(); guard.insert(target_prefix.clone(), watcher); }
+    })
+    .map_err(|e| e.to_string())?;
+    watcher
+        .watch(Path::new(&path_str), RecursiveMode::Recursive)
+        .map_err(|e| format!("Failed to watch folder: {}", e))?;
+    {
+        let mut guard = state.watchers.lock().unwrap();
+        guard.insert(target_prefix.clone(), watcher);
+    }
 
     let app_handle = app.clone();
     let base_path = PathBuf::from(&path_str);
@@ -608,7 +725,9 @@ fn start_watcher(app: tauri::AppHandle, state: State<'_, AppState>, path_str: St
         while let Some(event) = rx.recv().await {
             for path in event.paths {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with("~$") || name.ends_with(".tmp") || name == ".DS_Store" { continue; }
+                    if name.starts_with("~$") || name.ends_with(".tmp") || name == ".DS_Store" {
+                        continue;
+                    }
                 }
                 if let Ok(rel_path) = path.strip_prefix(&base_path) {
                     let rel_str = rel_path.to_string_lossy().replace("\\", "/");
@@ -619,7 +738,13 @@ fn start_watcher(app: tauri::AppHandle, state: State<'_, AppState>, path_str: St
                         let state_ref = app_handle.state::<AppState>();
                         if reserve_poll_budget(&app_handle, &state_ref, ApiBucket::Active).is_ok() {
                             if let Ok((client, bucket)) = get_s3_client().await {
-                                let _ = client.put_object().bucket(bucket).key(&key).body(ByteStream::from_static(b"")).send().await;
+                                let _ = client
+                                    .put_object()
+                                    .bucket(bucket)
+                                    .key(&key)
+                                    .body(ByteStream::from_static(b""))
+                                    .send()
+                                    .await;
                             }
                         }
                     } else if path.is_file() {
@@ -635,7 +760,10 @@ fn start_watcher(app: tauri::AppHandle, state: State<'_, AppState>, path_str: St
         }
     });
 
-    log(&format!("Started watching: {} -> {}", path_str, target_prefix));
+    log(&format!(
+        "Started watching: {} -> {}",
+        path_str, target_prefix
+    ));
     Ok(())
 }
 
@@ -649,12 +777,13 @@ async fn upload_local_file(
 
     let result = async {
         let (client, bucket) = get_s3_client().await?;
-        let body = ByteStream::from_path(&local_file_path)
-            .await
-            .map_err(|e| {
-                log(&format!("File open error for '{}': {:?}", local_file_path, e));
-                format!("Could not open file for upload: {}", e)
-            })?;
+        let body = ByteStream::from_path(&local_file_path).await.map_err(|e| {
+            log(&format!(
+                "File open error for '{}': {:?}",
+                local_file_path, e
+            ));
+            format!("Could not open file for upload: {}", e)
+        })?;
         client
             .put_object()
             .bucket(bucket)
@@ -673,7 +802,10 @@ async fn upload_local_file(
 
     match result {
         Ok(_) => {
-            log(&format!("Upload complete: {} (charged {:?})", s3_key, charged));
+            log(&format!(
+                "Upload complete: {} (charged {:?})",
+                s3_key, charged
+            ));
             let _ = app.emit("upload-success", s3_key);
             Ok(())
         }
@@ -690,7 +822,10 @@ async fn perform_initial_sync(
     local_path: String,
     target_prefix: String,
 ) -> Result<(), String> {
-    log(&format!("Starting initial directory sync for {}", target_prefix));
+    log(&format!(
+        "Starting initial directory sync for {}",
+        target_prefix
+    ));
     let base_path = PathBuf::from(&local_path);
     let v1 = reliability_v1_enabled();
     let mut uploaded = 0u32;
@@ -708,7 +843,10 @@ async fn perform_initial_sync(
             let state = app.state::<AppState>();
             let tracker = state.budget.lock().unwrap();
             let level = tracker.active_level();
-            if matches!(level, BudgetLevel::Paused | BudgetLevel::LocalOnly | BudgetLevel::Blocked) {
+            if matches!(
+                level,
+                BudgetLevel::Paused | BudgetLevel::LocalOnly | BudgetLevel::Blocked
+            ) {
                 log(&format!(
                     "Initial sync paused at {:?}: {} uploaded, {} remaining (will resume on next login or after midnight)",
                     level, uploaded, skipped
@@ -722,7 +860,15 @@ async fn perform_initial_sync(
             let full_s3_key = format!("{}{}", target_prefix, rel_str);
             if path.is_file() {
                 let state = app.state::<AppState>();
-                if upload_local_file(app.clone(), &state, path.to_string_lossy().to_string(), full_s3_key).await.is_ok() {
+                if upload_local_file(
+                    app.clone(),
+                    &state,
+                    path.to_string_lossy().to_string(),
+                    full_s3_key,
+                )
+                .await
+                .is_ok()
+                {
                     uploaded += 1;
                 } else {
                     skipped += 1;
@@ -730,14 +876,20 @@ async fn perform_initial_sync(
             }
         }
     }
-    log(&format!("Initial sync finished: {} uploaded, {} skipped", uploaded, skipped));
+    log(&format!(
+        "Initial sync finished: {} uploaded, {} skipped",
+        uploaded, skipped
+    ));
     Ok(())
 }
 
 // --- DIRTY FLAGS (DEC-061a) ---
 
 fn get_dirty_path(app: &tauri::AppHandle, org_id: &str, file_name: &str) -> PathBuf {
-    let mut path = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut path = app
+        .path()
+        .app_config_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
     path.push("shared");
     path.push(org_id);
     let _ = std::fs::create_dir_all(&path);
@@ -766,18 +918,29 @@ fn requeue_dirty_pipelines(app: &tauri::AppHandle, state: &AppState, org_id: &st
     ];
     let mut queued = 0u32;
     for (file_name, s3_path) in pipelines {
-        if !is_dirty(app, org_id, file_name) { continue; }
+        if !is_dirty(app, org_id, file_name) {
+            continue;
+        }
         let key = format!("{}/shared/{}", org_id, s3_path);
 
         {
             let queue = state.pending_json_writes.lock().unwrap();
-            if queue.contains_key(&key) { continue; }
+            if queue.contains_key(&key) {
+                continue;
+            }
         }
 
         let local_path = get_shared_json_path(app, org_id, file_name);
         if let Ok(json) = std::fs::read_to_string(&local_path) {
-            if json.is_empty() { continue; }
-            state.pending_json_writes.lock().unwrap().entry(key).or_insert(json);
+            if json.is_empty() {
+                continue;
+            }
+            state
+                .pending_json_writes
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_insert(json);
             queued += 1;
             log(&format!("Re-queued dirty pipeline: {}", file_name));
         }
@@ -801,10 +964,15 @@ fn parse_key_to_org_file(key: &str) -> Option<(String, String)> {
 }
 
 fn merge_payload_for_key(key: &str) -> (&'static str, &'static str) {
-    if key.contains("/tasks/") { ("tasks", "updated_at") }
-    else if key.contains("/calendar/") { ("events", "updated_at") }
-    else if key.contains("/projects/") { ("projects", "updated_at") }
-    else { ("records", "updated_at") }
+    if key.contains("/tasks/") {
+        ("tasks", "updated_at")
+    } else if key.contains("/calendar/") {
+        ("events", "updated_at")
+    } else if key.contains("/projects/") {
+        ("projects", "updated_at")
+    } else {
+        ("records", "updated_at")
+    }
 }
 
 // --- BATCH SYNC (DEC-061 + DEC-065) ---
@@ -814,13 +982,17 @@ async fn flush_pending_json(app: tauri::AppHandle, state: State<'_, AppState>) {
         let mut guard = state.pending_json_writes.lock().unwrap();
         guard.drain().collect()
     };
-    if pending.is_empty() { return; }
+    if pending.is_empty() {
+        return;
+    }
 
     let (client, bucket) = match get_s3_client().await {
         Ok(c) => c,
         Err(e) => {
             let mut queue = state.pending_json_writes.lock().unwrap();
-            for (k, v) in pending { queue.entry(k).or_insert(v); }
+            for (k, v) in pending {
+                queue.entry(k).or_insert(v);
+            }
             log(&format!("Flush aborted (no client): {}", e));
             return;
         }
@@ -855,8 +1027,16 @@ async fn flush_pending_json(app: tauri::AppHandle, state: State<'_, AppState>) {
         let remote_json = match fetched {
             Ok(r) => r,
             Err(e) => {
-                log(&format!("Flush deferred (cloud read failed): {} - {}", key, e));
-                state.pending_json_writes.lock().unwrap().entry(key).or_insert(local_json);
+                log(&format!(
+                    "Flush deferred (cloud read failed): {} - {}",
+                    key, e
+                ));
+                state
+                    .pending_json_writes
+                    .lock()
+                    .unwrap()
+                    .entry(key)
+                    .or_insert(local_json);
                 continue;
             }
         };
@@ -868,7 +1048,15 @@ async fn flush_pending_json(app: tauri::AppHandle, state: State<'_, AppState>) {
         };
 
         let body = ByteStream::from(merged.clone().into_bytes());
-        match client.put_object().bucket(&bucket).key(&key).body(body).content_type("application/json").send().await {
+        match client
+            .put_object()
+            .bucket(&bucket)
+            .key(&key)
+            .body(body)
+            .content_type("application/json")
+            .send()
+            .await
+        {
             Ok(resp) => {
                 let etag = resp.e_tag().unwrap_or_default().to_string();
                 if let Some((org_id, file_name)) = parse_key_to_org_file(&key) {
@@ -876,17 +1064,26 @@ async fn flush_pending_json(app: tauri::AppHandle, state: State<'_, AppState>) {
                     let queue = state.pending_json_writes.lock().unwrap();
                     let local_path = get_shared_json_path(&app, &org_id, &file_name);
                     let unchanged = !queue.contains_key(&key)
-                        && std::fs::read_to_string(&local_path).is_ok_and(|current| current == local_json);
+                        && std::fs::read_to_string(&local_path)
+                            .is_ok_and(|current| current == local_json);
                     if unchanged {
                         let _ = std::fs::write(&local_path, &merged);
-                        let _ = std::fs::write(get_json_meta_path(&app, &org_id, &file_name), &etag);
+                        let _ =
+                            std::fs::write(get_json_meta_path(&app, &org_id, &file_name), &etag);
                         clear_dirty(&app, &org_id, &file_name);
                     }
                 }
-                log(&format!("Synced JSON: {} (charged: {:?}, etag: {})", key, charged_bucket, etag));
+                log(&format!(
+                    "Synced JSON: {} (charged: {:?}, etag: {})",
+                    key, charged_bucket, etag
+                ));
             }
             Err(e) => {
-                log(&format!("PUT failed: {} - {} - re-queued", key, format_s3_error(e)));
+                log(&format!(
+                    "PUT failed: {} - {} - re-queued",
+                    key,
+                    format_s3_error(e)
+                ));
                 let mut queue = state.pending_json_writes.lock().unwrap();
                 queue.entry(key).or_insert(local_json);
             }
@@ -907,7 +1104,9 @@ async fn flush_upload_queue(app: &tauri::AppHandle, state: &AppState, force: boo
                 .collect()
         };
 
-        if to_attempt.is_empty() { return; }
+        if to_attempt.is_empty() {
+            return;
+        }
 
         let _ = app.emit(
             "sync-status",
@@ -941,7 +1140,10 @@ async fn flush_upload_queue(app: &tauri::AppHandle, state: &AppState, force: boo
             );
         }
         if fail > 0 {
-            log(&format!("Upload queue: {} succeeded, {} deferred for retry", success, fail));
+            log(&format!(
+                "Upload queue: {} succeeded, {} deferred for retry",
+                success, fail
+            ));
         }
     } else {
         // v0: original drain-all behavior — failures silently dropped
@@ -965,13 +1167,16 @@ async fn flush_upload_queue(app: &tauri::AppHandle, state: &AppState, force: boo
                 result
             }
         };
-        if files.is_empty() { return; }
+        if files.is_empty() {
+            return;
+        }
         let _ = app.emit(
             "sync-status",
             serde_json::json!({ "status": "flushing", "message": format!("Syncing {} files...", files.len()) }),
         );
         for (key, path) in files {
-            let _ = upload_local_file(app.clone(), state, path.to_string_lossy().to_string(), key).await;
+            let _ = upload_local_file(app.clone(), state, path.to_string_lossy().to_string(), key)
+                .await;
         }
         let _ = app.emit(
             "sync-status",
@@ -981,7 +1186,10 @@ async fn flush_upload_queue(app: &tauri::AppHandle, state: &AppState, force: boo
 }
 
 #[tauri::command]
-async fn flush_pending_uploads(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+async fn flush_pending_uploads(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     flush_upload_queue(&app, &state, true).await;
     flush_pending_json(app.clone(), state).await;
     Ok(())
@@ -990,19 +1198,28 @@ async fn flush_pending_uploads(app: tauri::AppHandle, state: State<'_, AppState>
 // --- FILE PREVIEW & CACHE ---
 
 #[tauri::command]
-async fn read_local_file_as_base64(local_root: String, s3_key: String, user_path: String) -> Result<String, String> {
+async fn read_local_file_as_base64(
+    local_root: String,
+    s3_key: String,
+    user_path: String,
+) -> Result<String, String> {
     let safe_user_path = sanitize_prefix(&user_path);
     let relative_path = s3_key.strip_prefix(&safe_user_path).unwrap_or(&s3_key);
     let full_path = PathBuf::from(&local_root).join(relative_path);
     if !full_path.exists() {
         return Err("File not found locally".to_string());
     }
-    let bytes = tokio::fs::read(&full_path).await.map_err(|e| format!("Failed to read local file: {}", e))?;
+    let bytes = tokio::fs::read(&full_path)
+        .await
+        .map_err(|e| format!("Failed to read local file: {}", e))?;
     Ok(general_purpose::STANDARD.encode(&bytes))
 }
 
 fn cache_dir(app: &tauri::AppHandle) -> PathBuf {
-    let mut path = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut path = app
+        .path()
+        .app_config_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
     path.push("file_cache");
     let _ = std::fs::create_dir_all(&path);
     path
@@ -1025,14 +1242,23 @@ struct CacheMeta {
 fn get_cache_paths(app: &tauri::AppHandle, s3_key: &str) -> (PathBuf, PathBuf) {
     let dir = cache_dir(app);
     let key_hash = cache_key(s3_key);
-    let ext = Path::new(s3_key).extension().and_then(|e| e.to_str()).unwrap_or("bin");
+    let ext = Path::new(s3_key)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("bin");
     let cache_file = dir.join(format!("{}.{}", key_hash, ext));
     let meta_file = dir.join(format!("{}.meta.json", key_hash));
     (cache_file, meta_file)
 }
 
 #[tauri::command]
-async fn cache_file_from_cloud(app: tauri::AppHandle, state: State<'_, AppState>, s3_key: String, last_modified: String, force_refresh: bool) -> Result<String, String> {
+async fn cache_file_from_cloud(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    s3_key: String,
+    last_modified: String,
+    force_refresh: bool,
+) -> Result<String, String> {
     check_download_allowed(&state)?;
     let (cache_file, meta_file) = get_cache_paths(&app, &s3_key);
     let now = Local::now().timestamp();
@@ -1048,13 +1274,32 @@ async fn cache_file_from_cloud(app: tauri::AppHandle, state: State<'_, AppState>
         }
     }
     check_read_allowed(&state, ApiBucket::Active)?;
-    log(&format!("Cache MISS for {}. Downloading from cloud...", s3_key));
+    log(&format!(
+        "Cache MISS for {}. Downloading from cloud...",
+        s3_key
+    ));
     let (client, bucket) = get_s3_client().await?;
-    let resp = client.get_object().bucket(bucket).key(&s3_key).send().await.map_err(format_s3_error)?;
-    let bytes = resp.body.collect().await.map_err(|e| format!("Read error: {}", e))?.into_bytes();
+    let resp = client
+        .get_object()
+        .bucket(bucket)
+        .key(&s3_key)
+        .send()
+        .await
+        .map_err(format_s3_error)?;
+    let bytes = resp
+        .body
+        .collect()
+        .await
+        .map_err(|e| format!("Read error: {}", e))?
+        .into_bytes();
     let size = bytes.len() as u64;
     let _ = std::fs::write(&cache_file, &bytes);
-    let meta = CacheMeta { s3_key: s3_key.clone(), last_modified: last_modified.clone(), cached_at: now, size };
+    let meta = CacheMeta {
+        s3_key: s3_key.clone(),
+        last_modified: last_modified.clone(),
+        cached_at: now,
+        size,
+    };
     if let Ok(json) = serde_json::to_string(&meta) {
         let _ = std::fs::write(&meta_file, json);
     }
@@ -1063,7 +1308,14 @@ async fn cache_file_from_cloud(app: tauri::AppHandle, state: State<'_, AppState>
 }
 
 #[tauri::command]
-async fn open_file_natively(app: tauri::AppHandle, state: State<'_, AppState>, s3_key: String, local_root: Option<String>, user_path: String, last_modified: String) -> Result<(), String> {
+async fn open_file_natively(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    s3_key: String,
+    local_root: Option<String>,
+    user_path: String,
+    last_modified: String,
+) -> Result<(), String> {
     check_download_allowed(&state)?;
     if let Some(root) = local_root {
         let safe_user_path = sanitize_prefix(&user_path);
@@ -1071,7 +1323,8 @@ async fn open_file_natively(app: tauri::AppHandle, state: State<'_, AppState>, s
         let full_path = PathBuf::from(&root).join(relative_path);
         if full_path.exists() {
             log(&format!("Opening locally: {:?}", full_path));
-            return tauri_plugin_opener::open_path(full_path, None::<&str>).map_err(|e| e.to_string());
+            return tauri_plugin_opener::open_path(full_path, None::<&str>)
+                .map_err(|e| e.to_string());
         }
     }
     let (cache_file, meta_file) = get_cache_paths(&app, &s3_key);
@@ -1081,7 +1334,8 @@ async fn open_file_natively(app: tauri::AppHandle, state: State<'_, AppState>, s
             if let Ok(meta) = serde_json::from_str::<CacheMeta>(&meta_str) {
                 if meta.last_modified == last_modified {
                     log(&format!("Opening from CACHE: {:?}", cache_file));
-                    return tauri_plugin_opener::open_path(cache_file, None::<&str>).map_err(|e| e.to_string());
+                    return tauri_plugin_opener::open_path(cache_file, None::<&str>)
+                        .map_err(|e| e.to_string());
                 }
             }
         }
@@ -1089,11 +1343,27 @@ async fn open_file_natively(app: tauri::AppHandle, state: State<'_, AppState>, s
     check_read_allowed(&state, ApiBucket::Active)?;
     log(&format!("Downloading for native open: {}", s3_key));
     let (client, bucket) = get_s3_client().await?;
-    let resp = client.get_object().bucket(bucket).key(&s3_key).send().await.map_err(format_s3_error)?;
-    let bytes = resp.body.collect().await.map_err(|e| e.to_string())?.into_bytes();
+    let resp = client
+        .get_object()
+        .bucket(bucket)
+        .key(&s3_key)
+        .send()
+        .await
+        .map_err(format_s3_error)?;
+    let bytes = resp
+        .body
+        .collect()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_bytes();
     let size = bytes.len() as u64;
     let _ = std::fs::write(&cache_file, &bytes);
-    let meta = CacheMeta { s3_key: s3_key.clone(), last_modified, cached_at: now, size };
+    let meta = CacheMeta {
+        s3_key: s3_key.clone(),
+        last_modified,
+        cached_at: now,
+        size,
+    };
     if let Ok(json) = serde_json::to_string(&meta) {
         let _ = std::fs::write(&meta_file, json);
     }
@@ -1107,18 +1377,29 @@ fn evict_cache_if_needed(dir: &PathBuf, max_bytes: u64) -> std::io::Result<()> {
     if let Ok(rd) = std::fs::read_dir(dir) {
         for entry in rd.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json") { continue; }
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                continue;
+            }
             if let Ok(meta) = entry.metadata() {
-                let cached_at = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+                let cached_at = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
                 total += meta.len();
                 entries.push((path, meta.len(), cached_at));
             }
         }
     }
-    if total <= max_bytes { return Ok(()); }
+    if total <= max_bytes {
+        return Ok(());
+    }
     entries.sort_by_key(|(_, _, t)| *t);
     for (path, size, _) in entries {
-        if total <= max_bytes { break; }
+        if total <= max_bytes {
+            break;
+        }
         let _ = std::fs::remove_file(&path);
         let meta_path = path.with_extension("meta.json");
         let _ = std::fs::remove_file(&meta_path);
@@ -1140,28 +1421,51 @@ fn clear_file_cache(app: tauri::AppHandle) -> Result<(), String> {
 
 // --- LOCAL LISTING ---
 #[tauri::command]
-fn list_local_files(local_root: String, current_prefix: String, user_path: String) -> Result<Vec<S3Object>, String> {
+fn list_local_files(
+    local_root: String,
+    current_prefix: String,
+    user_path: String,
+) -> Result<Vec<S3Object>, String> {
     let base = PathBuf::from(&local_root);
     let user_base = sanitize_prefix(&user_path);
-    let rel_prefix = current_prefix.strip_prefix(&user_base).unwrap_or("").trim_start_matches('/');
+    let rel_prefix = current_prefix
+        .strip_prefix(&user_base)
+        .unwrap_or("")
+        .trim_start_matches('/');
     let search_dir = base.join(rel_prefix);
-    if !search_dir.exists() { return Ok(vec![]); }
+    if !search_dir.exists() {
+        return Ok(vec![]);
+    }
     let mut objects = Vec::new();
     let entries = std::fs::read_dir(&search_dir).map_err(|e| format!("Local read error: {}", e))?;
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-        if name.starts_with('~') || name == ".DS_Store" { continue; }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        if name.starts_with('~') || name == ".DS_Store" {
+            continue;
+        }
         let metadata = entry.metadata().map_err(|e| e.to_string())?;
         let is_folder = metadata.is_dir();
-        let key = format!("{}{}{}", current_prefix, name, if is_folder { "/" } else { "" });
+        let key = format!(
+            "{}{}{}",
+            current_prefix,
+            name,
+            if is_folder { "/" } else { "" }
+        );
         let last_modified = metadata.modified().ok().map(|t| {
             let dt: chrono::DateTime<chrono::Utc> = t.into();
             dt.to_rfc3339()
         });
         objects.push(S3Object {
-            key, size: if is_folder { 0 } else { metadata.len() }, is_folder, last_modified,
+            key,
+            size: if is_folder { 0 } else { metadata.len() },
+            is_folder,
+            last_modified,
         });
     }
     Ok(objects)
@@ -1169,18 +1473,38 @@ fn list_local_files(local_root: String, current_prefix: String, user_path: Strin
 
 // --- IT SUPPORT ---
 #[tauri::command]
-async fn send_it_alert(app: tauri::AppHandle, state: State<'_, AppState>, user_name: String, user_org: String, user_dept: String, issue: String) -> Result<(), String> {
+async fn send_it_alert(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    user_name: String,
+    user_org: String,
+    user_dept: String,
+    issue: String,
+) -> Result<(), String> {
     let _ = reserve_write_budget(&app, &state, ApiBucket::Active, 1)?;
     let (client, bucket) = get_s3_client().await?;
     let now = Local::now();
     let file_timestamp = now.format("%Y-%m-%d_%H-%M-%S").to_string();
     let human_timestamp = now.format("%Y-%m-%d %H:%M:%S").to_string();
-    let key = format!("{}/it_alerts/{}_{}.json", user_org, file_timestamp, user_name.replace(" ", "_"));
+    let key = format!(
+        "{}/it_alerts/{}_{}.json",
+        user_org,
+        file_timestamp,
+        user_name.replace(" ", "_")
+    );
     let payload = serde_json::json!({
         "user_name": user_name, "user_org": user_org, "user_dept": user_dept, "issue": issue, "timestamp": human_timestamp, "status": "open"
     });
     let body = ByteStream::from(serde_json::to_vec(&payload).map_err(|e| e.to_string())?);
-    client.put_object().bucket(bucket).key(&key).body(body).content_type("application/json").send().await.map_err(format_s3_error)?;
+    client
+        .put_object()
+        .bucket(bucket)
+        .key(&key)
+        .body(body)
+        .content_type("application/json")
+        .send()
+        .await
+        .map_err(format_s3_error)?;
     log(&format!("IT Alert saved to S3: {}", key));
     Ok(())
 }
@@ -1199,25 +1523,47 @@ async fn poll_it_alerts_once(app: &tauri::AppHandle, org_id: &str) {
     };
     let prefix = format!("{}/it_alerts/", org_id);
     let cursor_path = {
-        let mut p = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut p = app
+            .path()
+            .app_config_dir()
+            .unwrap_or_else(|_| PathBuf::from("."));
         p.push("it_alerts_cursor.txt");
         p
     };
     let last_seen = std::fs::read_to_string(&cursor_path).unwrap_or_default();
 
-    if let Ok(resp) = client.list_objects_v2().bucket(&bucket).prefix(&prefix).send().await {
+    if let Ok(resp) = client
+        .list_objects_v2()
+        .bucket(&bucket)
+        .prefix(&prefix)
+        .send()
+        .await
+    {
         if let Some(contents) = resp.contents {
             let mut new_last = last_seen.clone();
             if new_last.is_empty() {
                 if let Some(newest) = contents.last() {
-                    if let Some(k) = &newest.key { new_last = k.clone(); }
+                    if let Some(k) = &newest.key {
+                        new_last = k.clone();
+                    }
                 }
             } else {
                 for obj in contents {
                     if let Some(key) = &obj.key {
                         if key > &new_last && key.ends_with(".json") {
-                            let msg = format!("New IT Alert from {}", key.split('/').next_back().unwrap_or("User").replace(".json", ""));
-                            let _ = app.notification().builder().title("Ubuveil IT Support").body(&msg).show();
+                            let msg = format!(
+                                "New IT Alert from {}",
+                                key.split('/')
+                                    .next_back()
+                                    .unwrap_or("User")
+                                    .replace(".json", "")
+                            );
+                            let _ = app
+                                .notification()
+                                .builder()
+                                .title("Ubuveil IT Support")
+                                .body(&msg)
+                                .show();
                             new_last = key.clone();
                         }
                     }
@@ -1238,13 +1584,19 @@ struct StorageCache {
 }
 
 fn get_storage_cache_path(app: &tauri::AppHandle) -> PathBuf {
-    let mut path = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut path = app
+        .path()
+        .app_config_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
     path.push("storage_usage.json");
     path
 }
 
 #[tauri::command]
-async fn get_storage_usage(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<u64, String> {
+async fn get_storage_usage(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<u64, String> {
     let cache_path = get_storage_cache_path(&app);
     if let Ok(content) = std::fs::read_to_string(&cache_path) {
         if let Ok(cache) = serde_json::from_str::<StorageCache>(&content) {
@@ -1260,14 +1612,25 @@ async fn get_storage_usage(app: tauri::AppHandle, state: State<'_, AppState>) ->
     let mut continuation_token: Option<String> = None;
     loop {
         let mut req = client.list_objects_v2().bucket(&bucket);
-        if let Some(token) = &continuation_token { req = req.continuation_token(token); }
+        if let Some(token) = &continuation_token {
+            req = req.continuation_token(token);
+        }
         let resp = req.send().await.map_err(format_s3_error)?;
         if let Some(contents) = resp.contents {
-            for obj in contents { total_size += obj.size.unwrap_or(0) as u64; }
+            for obj in contents {
+                total_size += obj.size.unwrap_or(0) as u64;
+            }
         }
-        if resp.is_truncated == Some(true) { continuation_token = resp.next_continuation_token; } else { break; }
+        if resp.is_truncated == Some(true) {
+            continuation_token = resp.next_continuation_token;
+        } else {
+            break;
+        }
     }
-    let cache = StorageCache { bytes: total_size, cached_at: Local::now().timestamp() };
+    let cache = StorageCache {
+        bytes: total_size,
+        cached_at: Local::now().timestamp(),
+    };
     if let Ok(json) = serde_json::to_string(&cache) {
         let _ = std::fs::write(&cache_path, json);
     }
@@ -1289,19 +1652,39 @@ fn get_storage_quota() -> u64 {
 }
 
 #[tauri::command]
-async fn list_files(state: State<'_, AppState>, prefix: Option<String>) -> Result<Vec<S3Object>, String> {
+async fn list_files(
+    state: State<'_, AppState>,
+    prefix: Option<String>,
+) -> Result<Vec<S3Object>, String> {
     check_download_allowed(&state)?;
     check_read_allowed(&state, ApiBucket::Active)?;
     let raw_prefix = prefix.unwrap_or_default();
     let search_prefix = sanitize_prefix(&raw_prefix);
     let (client, bucket) = get_s3_client().await?;
-    let resp = client.list_objects_v2().bucket(bucket).prefix(&search_prefix).delimiter("/").send().await.map_err(format_s3_error)?;
+    let resp = client
+        .list_objects_v2()
+        .bucket(bucket)
+        .prefix(&search_prefix)
+        .delimiter("/")
+        .send()
+        .await
+        .map_err(format_s3_error)?;
     let mut objects = Vec::new();
     if let Some(prefixes) = resp.common_prefixes {
         for p in prefixes {
             if let Some(p_prefix) = p.prefix {
-                let display_name = p_prefix.strip_prefix(&search_prefix).unwrap_or(&p_prefix).to_string();
-                if !display_name.is_empty() { objects.push(S3Object { key: p_prefix, size: 0, is_folder: true, last_modified: None }); }
+                let display_name = p_prefix
+                    .strip_prefix(&search_prefix)
+                    .unwrap_or(&p_prefix)
+                    .to_string();
+                if !display_name.is_empty() {
+                    objects.push(S3Object {
+                        key: p_prefix,
+                        size: 0,
+                        is_folder: true,
+                        last_modified: None,
+                    });
+                }
             }
         }
     }
@@ -1310,16 +1693,36 @@ async fn list_files(state: State<'_, AppState>, prefix: Option<String>) -> Resul
             let last_mod = object.last_modified().map(|dt| dt.to_string());
             let size = object.size.unwrap_or(0) as u64;
             if let Some(key) = object.key {
-                if key == search_prefix { continue; }
+                if key == search_prefix {
+                    continue;
+                }
                 let normalized_key = key.trim_end_matches('/');
-                let has_extension = normalized_key.split('/').next_back().unwrap_or("").contains('.');
+                let has_extension = normalized_key
+                    .split('/')
+                    .next_back()
+                    .unwrap_or("")
+                    .contains('.');
                 let is_folder = key.ends_with('/') || (size == 0 && !has_extension);
                 if is_folder {
-                    let exists = objects.iter().any(|o| o.key.trim_end_matches('/') == normalized_key);
-                    if exists { continue; }
-                    objects.push(S3Object { key: format!("{}/", normalized_key), size: 0, is_folder: true, last_modified: last_mod });
+                    let exists = objects
+                        .iter()
+                        .any(|o| o.key.trim_end_matches('/') == normalized_key);
+                    if exists {
+                        continue;
+                    }
+                    objects.push(S3Object {
+                        key: format!("{}/", normalized_key),
+                        size: 0,
+                        is_folder: true,
+                        last_modified: last_mod,
+                    });
                 } else {
-                    objects.push(S3Object { key, size, is_folder: false, last_modified: last_mod });
+                    objects.push(S3Object {
+                        key,
+                        size,
+                        is_folder: false,
+                        last_modified: last_mod,
+                    });
                 }
             }
         }
@@ -1328,12 +1731,23 @@ async fn list_files(state: State<'_, AppState>, prefix: Option<String>) -> Resul
 }
 
 #[tauri::command]
-async fn create_folder(state: State<'_, AppState>, folder_name: String, current_prefix: String) -> Result<(), String> {
+async fn create_folder(
+    state: State<'_, AppState>,
+    folder_name: String,
+    current_prefix: String,
+) -> Result<(), String> {
     reserve_poll_budget_via_state(&state, ApiBucket::Active)?;
     let safe_prefix = sanitize_prefix(&current_prefix);
     let key = format!("{}{}/", safe_prefix, folder_name);
     let (client, bucket) = get_s3_client().await?;
-    client.put_object().bucket(bucket).key(&key).body(ByteStream::from_static(b"")).send().await.map_err(format_s3_error)?;
+    client
+        .put_object()
+        .bucket(bucket)
+        .key(&key)
+        .body(ByteStream::from_static(b""))
+        .send()
+        .await
+        .map_err(format_s3_error)?;
     Ok(())
 }
 
@@ -1341,7 +1755,13 @@ async fn create_folder(state: State<'_, AppState>, folder_name: String, current_
 async fn delete_object(state: State<'_, AppState>, key: String) -> Result<(), String> {
     reserve_poll_budget_via_state(&state, ApiBucket::Active)?;
     let (client, bucket) = get_s3_client().await?;
-    client.delete_object().bucket(bucket).key(&key).send().await.map_err(format_s3_error)?;
+    client
+        .delete_object()
+        .bucket(bucket)
+        .key(&key)
+        .send()
+        .await
+        .map_err(format_s3_error)?;
     Ok(())
 }
 
@@ -1349,30 +1769,68 @@ async fn delete_object(state: State<'_, AppState>, key: String) -> Result<(), St
 async fn get_share_url(state: State<'_, AppState>, key: String) -> Result<String, String> {
     check_download_allowed(&state)?;
     let (client, bucket) = get_s3_client().await?;
-    let presigning_config = aws_sdk_s3::presigning::PresigningConfig::builder().expires_in(Duration::from_secs(3600)).build().map_err(|e| format!("Failed to build presigning config: {}", e))?;
-    let presigned_req = client.get_object().bucket(bucket).key(key).presigned(presigning_config).await.map_err(|e| format!("Failed to generate URL: {:?}", e))?;
+    let presigning_config = aws_sdk_s3::presigning::PresigningConfig::builder()
+        .expires_in(Duration::from_secs(3600))
+        .build()
+        .map_err(|e| format!("Failed to build presigning config: {}", e))?;
+    let presigned_req = client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .presigned(presigning_config)
+        .await
+        .map_err(|e| format!("Failed to generate URL: {:?}", e))?;
     Ok(presigned_req.uri().to_string())
 }
 
 #[tauri::command]
-async fn upload_file(app: tauri::AppHandle, state: State<'_, AppState>, file_path: String, current_prefix: String) -> Result<(), String> {
+async fn upload_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    file_path: String,
+    current_prefix: String,
+) -> Result<(), String> {
     let safe_prefix = sanitize_prefix(&current_prefix);
-    let file_name = Path::new(&file_path).file_name().and_then(|n| n.to_str()).ok_or("Invalid file name")?.to_string();
+    let file_name = Path::new(&file_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("Invalid file name")?
+        .to_string();
     let key = format!("{}{}", safe_prefix, file_name);
     upload_local_file(app, &state, file_path, key).await
 }
 
 #[tauri::command]
-async fn download_file(app: tauri::AppHandle, state: State<'_, AppState>, key: String) -> Result<String, String> {
+async fn download_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    key: String,
+) -> Result<String, String> {
     check_download_allowed(&state)?;
     check_read_allowed(&state, ApiBucket::Active)?;
     let (client, bucket) = get_s3_client().await?;
-    let resp = client.get_object().bucket(bucket).key(&key).send().await.map_err(format_s3_error)?;
-    let bytes = resp.body.collect().await.map_err(|e| format!("Failed to read body: {}", e))?.into_bytes();
+    let resp = client
+        .get_object()
+        .bucket(bucket)
+        .key(&key)
+        .send()
+        .await
+        .map_err(format_s3_error)?;
+    let bytes = resp
+        .body
+        .collect()
+        .await
+        .map_err(|e| format!("Failed to read body: {}", e))?
+        .into_bytes();
     let file_name = key.split('/').next_back().unwrap_or("downloaded_file");
-    let download_dir = app.path().download_dir().map_err(|e| format!("Could not find Downloads folder: {}", e))?;
+    let download_dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("Could not find Downloads folder: {}", e))?;
     let dest_path = download_dir.join(file_name);
-    tokio::fs::write(&dest_path, bytes).await.map_err(|e| format!("Failed to save file: {}", e))?;
+    tokio::fs::write(&dest_path, bytes)
+        .await
+        .map_err(|e| format!("Failed to save file: {}", e))?;
     Ok(dest_path.to_string_lossy().to_string())
 }
 
@@ -1384,7 +1842,12 @@ async fn get_company_profile(state: State<'_, AppState>, org_id: String) -> Resu
     let key = format!("{}/company_profile.json", org_id);
     match client.get_object().bucket(&bucket).key(&key).send().await {
         Ok(resp) => {
-            let bytes = resp.body.collect().await.map_err(|e| e.to_string())?.into_bytes();
+            let bytes = resp
+                .body
+                .collect()
+                .await
+                .map_err(|e| e.to_string())?
+                .into_bytes();
             String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())
         }
         Err(_) => Ok("{}".to_string()),
@@ -1402,8 +1865,14 @@ async fn save_company_profile(
     let (client, bucket) = get_s3_client().await?;
     let key = format!("{}/company_profile.json", org_id);
     let body = ByteStream::from(profile_json.into_bytes());
-    client.put_object().bucket(bucket).key(&key).body(body)
-        .content_type("application/json").send().await
+    client
+        .put_object()
+        .bucket(bucket)
+        .key(&key)
+        .body(body)
+        .content_type("application/json")
+        .send()
+        .await
         .map_err(format_s3_error)?;
     Ok(())
 }
@@ -1416,7 +1885,10 @@ struct ComplianceAlert {
 }
 
 #[tauri::command]
-async fn check_compliance_alerts(state: State<'_, AppState>, org_id: String) -> Result<Vec<ComplianceAlert>, String> {
+async fn check_compliance_alerts(
+    state: State<'_, AppState>,
+    org_id: String,
+) -> Result<Vec<ComplianceAlert>, String> {
     check_read_allowed(&state, ApiBucket::Active)?;
     let (client, bucket) = get_s3_client().await?;
     let key = format!("{}/company_profile.json", org_id);
@@ -1424,23 +1896,51 @@ async fn check_compliance_alerts(state: State<'_, AppState>, org_id: String) -> 
         Ok(r) => r,
         Err(_) => return Ok(vec![]),
     };
-    let bytes = resp.body.collect().await.map_err(|e| e.to_string())?.into_bytes();
+    let bytes = resp
+        .body
+        .collect()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_bytes();
     let json: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(_) => return Ok(vec![]),
     };
-    let families = json.get("compliance_docs")
-        .and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let families = json
+        .get("compliance_docs")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
     let mut alerts = Vec::new();
     let today = Local::now().date_naive();
     for family in families {
-        let name = family.get("name").and_then(|v| v.as_str()).unwrap_or("Unknown").to_string();
-        let versions = family.get("versions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let name = family
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown")
+            .to_string();
+        let versions = family
+            .get("versions")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
         let mut best: Option<(String, String, String)> = None;
         for v in versions {
-            let issued = v.get("issued_date").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let expiry = v.get("expiry_date").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let uploaded = v.get("uploaded_at").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let issued = v
+                .get("issued_date")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let expiry = v
+                .get("expiry_date")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let uploaded = v
+                .get("uploaded_at")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
             match &best {
                 None => best = Some((issued, expiry, uploaded)),
                 Some((bi, _, bu)) => {
@@ -1451,18 +1951,33 @@ async fn check_compliance_alerts(state: State<'_, AppState>, org_id: String) -> 
                         (Some(_), None) => true,
                         _ => false,
                     };
-                    if take { best = Some((issued, expiry, uploaded)); }
+                    if take {
+                        best = Some((issued, expiry, uploaded));
+                    }
                 }
             }
         }
-        let expiry_str = match best { Some((_, e, _)) => e, None => continue };
-        if expiry_str.is_empty() { continue; }
+        let expiry_str = match best {
+            Some((_, e, _)) => e,
+            None => continue,
+        };
+        if expiry_str.is_empty() {
+            continue;
+        }
         if let Ok(expiry) = chrono::NaiveDate::parse_from_str(&expiry_str, "%Y-%m-%d") {
             let days = (expiry - today).num_days();
             if days < 0 {
-                alerts.push(ComplianceAlert { name, status: "expired".to_string(), days_until_expiry: days });
+                alerts.push(ComplianceAlert {
+                    name,
+                    status: "expired".to_string(),
+                    days_until_expiry: days,
+                });
             } else if days <= 30 {
-                alerts.push(ComplianceAlert { name, status: "expiring".to_string(), days_until_expiry: days });
+                alerts.push(ComplianceAlert {
+                    name,
+                    status: "expiring".to_string(),
+                    days_until_expiry: days,
+                });
             }
         }
     }
@@ -1481,11 +1996,20 @@ async fn upload_compliance_doc(
     let _ = reserve_write_budget(&app, &state, ApiBucket::Active, 1)?;
     let (client, bucket) = get_s3_client().await?;
     let key = format!("{}/shared/compliance/{}-{}", org_id, doc_id, filename);
-    let body = ByteStream::from_path(&local_path)
+    let body = ByteStream::from_path(&local_path).await.map_err(|e| {
+        format!(
+            "Could not open '{}' for upload. It may have been moved or renamed. ({})",
+            filename, e
+        )
+    })?;
+    client
+        .put_object()
+        .bucket(bucket)
+        .key(&key)
+        .body(body)
+        .content_type("application/octet-stream")
+        .send()
         .await
-        .map_err(|e| format!("Could not open '{}' for upload. It may have been moved or renamed. ({})", filename, e))?;
-    client.put_object().bucket(bucket).key(&key).body(body)
-        .content_type("application/octet-stream").send().await
         .map_err(format_s3_error)?;
     Ok(key)
 }
@@ -1536,7 +2060,10 @@ fn get_autentico_url() -> Result<String, String> {
 }
 
 fn get_last_validate_path(app: &tauri::AppHandle) -> PathBuf {
-    let mut path = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut path = app
+        .path()
+        .app_config_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
     path.push("last_validate.txt");
     path
 }
@@ -1544,13 +2071,16 @@ fn get_last_validate_path(app: &tauri::AppHandle) -> PathBuf {
 fn get_last_validate(app: &tauri::AppHandle) -> Option<chrono::DateTime<chrono::Utc>> {
     let path = get_last_validate_path(app);
     let content = std::fs::read_to_string(path).ok()?;
-    chrono::DateTime::parse_from_rfc3339(content.trim()).ok()
+    chrono::DateTime::parse_from_rfc3339(content.trim())
+        .ok()
         .map(|dt| dt.with_timezone(&chrono::Utc))
 }
 
 fn set_last_validate(app: &tauri::AppHandle, server_time: &str) {
     let path = get_last_validate_path(app);
-    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let _ = std::fs::write(path, server_time);
 }
 
@@ -1569,18 +2099,47 @@ fn verify_jwt(token: &str) -> Result<JwtClaims, String> {
 
 fn translate_to_user(claims: &JwtClaims) -> Result<User, String> {
     let meta = &claims.user_metadata;
-    let role = meta.get("role").and_then(|v| v.as_str()).ok_or("Missing role claim")?;
+    let role = meta
+        .get("role")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing role claim")?;
     Ok(User {
         id: claims.sub.clone(),
-        name: meta.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        email: meta.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        name: meta
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        email: meta
+            .get("email")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
         role: role.to_string(),
-        org: meta.get("org").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        orgs: meta.get("orgs").and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        org: meta
+            .get("org")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        orgs: meta
+            .get("orgs")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default(),
-        dept: meta.get("dept").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        path: meta.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        dept: meta
+            .get("dept")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        path: meta
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
         capabilities: crate::rbac::capabilities_for_role(role),
     })
 }
@@ -1595,7 +2154,8 @@ async fn fetch_validate_and_cache_server_time(
         .post(format!("{}/api/v1/auth/validate", base_url))
         .header("X-Autentico-API-Version", "1")
         .header("Authorization", format!("Bearer {}", token))
-        .send().await
+        .send()
+        .await
         .map_err(|e| format!("Validate failed: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("Validate returned {}", resp.status()));
@@ -1606,22 +2166,39 @@ async fn fetch_validate_and_cache_server_time(
 }
 
 #[tauri::command]
-async fn autentico_login(app: tauri::AppHandle, state: State<'_, AppState>, username: String, password: String) -> Result<LoginResponse, String> {
+async fn autentico_login(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    username: String,
+    password: String,
+) -> Result<LoginResponse, String> {
     let base_url = get_autentico_url()?;
     let client = build_http_client();
     let resp = client
         .post(format!("{}/api/v1/auth/login", base_url))
         .header("X-Autentico-API-Version", "1")
         .json(&serde_json::json!({"username": username, "password": password}))
-        .send().await
+        .send()
+        .await
         .map_err(|e| format!("Cannot reach auth server: {}", e))?;
     let status = resp.status();
-    let body: serde_json::Value = resp.json().await.map_err(|e| format!("Bad response: {}", e))?;
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Bad response: {}", e))?;
     if !status.is_success() {
-        let msg = body.get("message").and_then(|v| v.as_str()).unwrap_or("Login failed").to_string();
+        let msg = body
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Login failed")
+            .to_string();
         return Err(msg);
     }
-    let token = body.get("token").and_then(|v| v.as_str()).ok_or("Missing token in response")?.to_string();
+    let token = body
+        .get("token")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing token in response")?
+        .to_string();
     let claims = verify_jwt(&token)?;
     let user = translate_to_user(&claims)?;
     set_credential(KEYRING_JWT, &token)?;
@@ -1647,7 +2224,8 @@ async fn autentico_logout(state: State<'_, AppState>) -> Result<(), String> {
                     .post(format!("{}/api/v1/auth/logout", base_url))
                     .header("X-Autentico-API-Version", "1")
                     .header("Authorization", format!("Bearer {}", token))
-                    .send().await;
+                    .send()
+                    .await;
             }
         }
     }
@@ -1657,16 +2235,22 @@ async fn autentico_logout(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn autentico_validate(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<ValidateResponse, String> {
+async fn autentico_validate(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ValidateResponse, String> {
     let token = get_credential(KEYRING_JWT).map_err(|_| "No session".to_string())?;
-    if token.is_empty() { return Err("No session".to_string()); }
+    if token.is_empty() {
+        return Err("No session".to_string());
+    }
     let base_url = get_autentico_url()?;
     let client = build_http_client();
     let resp = client
         .post(format!("{}/api/v1/auth/validate", base_url))
         .header("X-Autentico-API-Version", "1")
         .header("Authorization", format!("Bearer {}", token))
-        .send().await
+        .send()
+        .await
         .map_err(|e| format!("Cannot reach auth server: {}", e))?;
     let status = resp.status();
     let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
@@ -1690,32 +2274,50 @@ async fn autentico_validate(app: tauri::AppHandle, state: State<'_, AppState>) -
 }
 
 #[tauri::command]
-async fn autentico_refresh(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<LoginResponse, String> {
+async fn autentico_refresh(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<LoginResponse, String> {
     let token = get_credential(KEYRING_JWT).map_err(|_| "No session".to_string())?;
-    if token.is_empty() { return Err("No session".to_string()); }
+    if token.is_empty() {
+        return Err("No session".to_string());
+    }
     let base_url = get_autentico_url()?;
     let client = build_http_client();
     let resp = client
         .post(format!("{}/api/v1/auth/refresh", base_url))
         .header("X-Autentico-API-Version", "1")
         .header("Authorization", format!("Bearer {}", token))
-        .send().await
+        .send()
+        .await
         .map_err(|e| format!("Cannot reach auth server: {}", e))?;
     let status = resp.status();
     let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
     if !status.is_success() {
-        let msg = body.get("message").and_then(|v| v.as_str()).unwrap_or("Refresh failed").to_string();
+        let msg = body
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Refresh failed")
+            .to_string();
         return Err(msg);
     }
-    let new_token = body.get("token").and_then(|v| v.as_str()).ok_or("Missing token")?.to_string();
+    let new_token = body
+        .get("token")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing token")?
+        .to_string();
     let claims = verify_jwt(&new_token)?;
     let user = translate_to_user(&claims)?;
     set_credential(KEYRING_JWT, &new_token)?;
     *state.sync_mode.lock().unwrap() = SyncMode::Active;
-    if let Err(e) = fetch_validate_and_cache_server_time(&app, &client, &base_url, &new_token).await {
+    if let Err(e) = fetch_validate_and_cache_server_time(&app, &client, &base_url, &new_token).await
+    {
         log(&format!("Post-refresh validate failed (non-fatal): {}", e));
     }
-    Ok(LoginResponse { token: new_token, user })
+    Ok(LoginResponse {
+        token: new_token,
+        user,
+    })
 }
 
 #[tauri::command]
@@ -1726,20 +2328,30 @@ async fn get_cached_user(app: tauri::AppHandle) -> Result<Option<User>, String> 
     };
     let claims = match verify_jwt(&token) {
         Ok(c) => c,
-        Err(e) => { log(&format!("Cached JWT verify failed: {}", e)); return Ok(None); }
+        Err(e) => {
+            log(&format!("Cached JWT verify failed: {}", e));
+            return Ok(None);
+        }
     };
     let now = chrono::Utc::now().timestamp();
-    if claims.exp <= now { return Ok(None); }
+    if claims.exp <= now {
+        return Ok(None);
+    }
     if let Some(last) = get_last_validate(&app) {
         let elapsed = chrono::Utc::now().signed_duration_since(last);
-        if elapsed.num_days() > 30 { return Ok(None); }
+        if elapsed.num_days() > 30 {
+            return Ok(None);
+        }
     }
     Ok(Some(translate_to_user(&claims)?))
 }
 
 // --- SHARED JSON PATH HELPERS ---
 fn get_shared_json_path(app: &tauri::AppHandle, org_id: &str, file_name: &str) -> PathBuf {
-    let mut path = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut path = app
+        .path()
+        .app_config_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
     path.push("shared");
     path.push(org_id);
     let _ = std::fs::create_dir_all(&path);
@@ -1748,7 +2360,10 @@ fn get_shared_json_path(app: &tauri::AppHandle, org_id: &str, file_name: &str) -
 }
 
 fn get_json_meta_path(app: &tauri::AppHandle, org_id: &str, file_name: &str) -> PathBuf {
-    let mut path = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut path = app
+        .path()
+        .app_config_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
     path.push("shared");
     path.push(org_id);
     let _ = std::fs::create_dir_all(&path);
@@ -1782,7 +2397,12 @@ pub struct TasksData {
 }
 
 #[tauri::command]
-async fn read_tasks(app: tauri::AppHandle, state: State<'_, AppState>, org_id: String, force_refresh: bool) -> Result<String, String> {
+async fn read_tasks(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    org_id: String,
+    force_refresh: bool,
+) -> Result<String, String> {
     let local_path = get_shared_json_path(&app, &org_id, "tasks.json");
     let meta_path = get_json_meta_path(&app, &org_id, "tasks.json");
 
@@ -1803,10 +2423,17 @@ async fn read_tasks(app: tauri::AppHandle, state: State<'_, AppState>, org_id: S
         match client.get_object().bucket(&bucket).key(&key).send().await {
             Ok(resp) => {
                 let etag = resp.e_tag().unwrap_or_default().to_string();
-                let bytes = resp.body.collect().await.map_err(|e| e.to_string())?.into_bytes();
+                let bytes = resp
+                    .body
+                    .collect()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .into_bytes();
                 json = String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())?;
                 std::fs::write(&local_path, &json).map_err(|e| e.to_string())?;
-                if !etag.is_empty() { let _ = std::fs::write(&meta_path, etag); }
+                if !etag.is_empty() {
+                    let _ = std::fs::write(&meta_path, etag);
+                }
             }
             Err(e) if e.as_service_error().is_some_and(|se| se.is_no_such_key()) => {
                 json = r#"{"schema_version":1,"tasks":[]}"#.to_string();
@@ -1816,7 +2443,10 @@ async fn read_tasks(app: tauri::AppHandle, state: State<'_, AppState>, org_id: S
         }
     }
 
-    let mut data: TasksData = serde_json::from_str(&json).unwrap_or(TasksData { schema_version: 1, tasks: vec![] });
+    let mut data: TasksData = serde_json::from_str(&json).unwrap_or(TasksData {
+        schema_version: 1,
+        tasks: vec![],
+    });
     let now = Utc::now();
     let mut changed = false;
     for task in &mut data.tasks {
@@ -1833,18 +2463,28 @@ async fn read_tasks(app: tauri::AppHandle, state: State<'_, AppState>, org_id: S
         }
     }
     let final_json = serde_json::to_string(&data).map_err(|e| e.to_string())?;
-    if changed { let _ = std::fs::write(&local_path, &final_json); }
+    if changed {
+        let _ = std::fs::write(&local_path, &final_json);
+    }
     Ok(final_json)
 }
 
 #[tauri::command]
-async fn write_tasks(app: tauri::AppHandle, state: State<'_, AppState>, org_id: String, tasks_json: String) -> Result<(), String> {
+async fn write_tasks(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    org_id: String,
+    tasks_json: String,
+) -> Result<(), String> {
     let local_path = get_shared_json_path(&app, &org_id, "tasks.json");
     let mut queue = state.pending_json_writes.lock().unwrap();
     std::fs::write(&local_path, &tasks_json).map_err(|e| e.to_string())?;
     mark_dirty(&app, &org_id, "tasks.json");
     queue.insert(format!("{}/shared/tasks/tasks.json", org_id), tasks_json);
-    let _ = app.emit("sync-status", serde_json::json!({ "status": "pending", "message": "Task changes queued for sync." }));
+    let _ = app.emit(
+        "sync-status",
+        serde_json::json!({ "status": "pending", "message": "Task changes queued for sync." }),
+    );
     Ok(())
 }
 
@@ -1863,7 +2503,8 @@ async fn fetch_autentico_users() -> Result<String, String> {
     let resp = client
         .get(format!("{}/api/v1/admin/users", base_url))
         .header("X-Autentico-Admin-Token", admin_token)
-        .send().await
+        .send()
+        .await
         .map_err(|e| {
             log(&format!("Auth Roster fetch failed: {:?}", e));
             format_auth_error(&e)
@@ -1911,7 +2552,9 @@ pub struct CalendarEvent {
     pub updated_at: Option<String>,
 }
 
-fn default_location_type() -> String { "tbd".to_string() }
+fn default_location_type() -> String {
+    "tbd".to_string()
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CalendarData {
@@ -1920,7 +2563,12 @@ pub struct CalendarData {
 }
 
 #[tauri::command]
-async fn read_calendar(app: tauri::AppHandle, state: State<'_, AppState>, org_id: String, force_refresh: bool) -> Result<String, String> {
+async fn read_calendar(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    org_id: String,
+    force_refresh: bool,
+) -> Result<String, String> {
     let local_path = get_shared_json_path(&app, &org_id, "events.json");
     let meta_path = get_json_meta_path(&app, &org_id, "events.json");
 
@@ -1940,10 +2588,17 @@ async fn read_calendar(app: tauri::AppHandle, state: State<'_, AppState>, org_id
     let json = match client.get_object().bucket(&bucket).key(&key).send().await {
         Ok(resp) => {
             let etag = resp.e_tag().unwrap_or_default().to_string();
-            let bytes = resp.body.collect().await.map_err(|e| e.to_string())?.into_bytes();
+            let bytes = resp
+                .body
+                .collect()
+                .await
+                .map_err(|e| e.to_string())?
+                .into_bytes();
             let json = String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())?;
             std::fs::write(&local_path, &json).map_err(|e| e.to_string())?;
-            if !etag.is_empty() { let _ = std::fs::write(&meta_path, etag); }
+            if !etag.is_empty() {
+                let _ = std::fs::write(&meta_path, etag);
+            }
             json
         }
         Err(e) if e.as_service_error().is_some_and(|se| se.is_no_such_key()) => {
@@ -1957,13 +2612,24 @@ async fn read_calendar(app: tauri::AppHandle, state: State<'_, AppState>, org_id
 }
 
 #[tauri::command]
-async fn write_calendar(app: tauri::AppHandle, state: State<'_, AppState>, org_id: String, calendar_json: String) -> Result<(), String> {
+async fn write_calendar(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    org_id: String,
+    calendar_json: String,
+) -> Result<(), String> {
     let local_path = get_shared_json_path(&app, &org_id, "events.json");
     let mut queue = state.pending_json_writes.lock().unwrap();
     std::fs::write(&local_path, &calendar_json).map_err(|e| e.to_string())?;
     mark_dirty(&app, &org_id, "events.json");
-    queue.insert(format!("{}/shared/calendar/events.json", org_id), calendar_json);
-    let _ = app.emit("sync-status", serde_json::json!({ "status": "pending", "message": "Calendar changes queued for sync." }));
+    queue.insert(
+        format!("{}/shared/calendar/events.json", org_id),
+        calendar_json,
+    );
+    let _ = app.emit(
+        "sync-status",
+        serde_json::json!({ "status": "pending", "message": "Calendar changes queued for sync." }),
+    );
     Ok(())
 }
 
@@ -1992,7 +2658,12 @@ pub struct ProjectsData {
 }
 
 #[tauri::command]
-async fn read_projects(app: tauri::AppHandle, state: State<'_, AppState>, org_id: String, force_refresh: bool) -> Result<String, String> {
+async fn read_projects(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    org_id: String,
+    force_refresh: bool,
+) -> Result<String, String> {
     let local_path = get_shared_json_path(&app, &org_id, "projects.json");
     let meta_path = get_json_meta_path(&app, &org_id, "projects.json");
 
@@ -2013,10 +2684,17 @@ async fn read_projects(app: tauri::AppHandle, state: State<'_, AppState>, org_id
         match client.get_object().bucket(&bucket).key(&key).send().await {
             Ok(resp) => {
                 let etag = resp.e_tag().unwrap_or_default().to_string();
-                let bytes = resp.body.collect().await.map_err(|e| e.to_string())?.into_bytes();
+                let bytes = resp
+                    .body
+                    .collect()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .into_bytes();
                 json = String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())?;
                 std::fs::write(&local_path, &json).map_err(|e| e.to_string())?;
-                if !etag.is_empty() { let _ = std::fs::write(&meta_path, etag); }
+                if !etag.is_empty() {
+                    let _ = std::fs::write(&meta_path, etag);
+                }
             }
             Err(e) if e.as_service_error().is_some_and(|se| se.is_no_such_key()) => {
                 json = r#"{"schema_version":1,"projects":[]}"#.to_string();
@@ -2030,13 +2708,24 @@ async fn read_projects(app: tauri::AppHandle, state: State<'_, AppState>, org_id
 }
 
 #[tauri::command]
-async fn write_projects(app: tauri::AppHandle, state: State<'_, AppState>, org_id: String, projects_json: String) -> Result<(), String> {
+async fn write_projects(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    org_id: String,
+    projects_json: String,
+) -> Result<(), String> {
     let local_path = get_shared_json_path(&app, &org_id, "projects.json");
     let mut queue = state.pending_json_writes.lock().unwrap();
     std::fs::write(&local_path, &projects_json).map_err(|e| e.to_string())?;
     mark_dirty(&app, &org_id, "projects.json");
-    queue.insert(format!("{}/shared/projects/projects.json", org_id), projects_json);
-    let _ = app.emit("sync-status", serde_json::json!({ "status": "pending", "message": "Project changes queued for sync." }));
+    queue.insert(
+        format!("{}/shared/projects/projects.json", org_id),
+        projects_json,
+    );
+    let _ = app.emit(
+        "sync-status",
+        serde_json::json!({ "status": "pending", "message": "Project changes queued for sync." }),
+    );
     Ok(())
 }
 
@@ -2049,19 +2738,26 @@ pub fn run() {
                 let _ = window.set_focus();
             }
         }))
-        .plugin(tauri_plugin_log::Builder::new()
-            .targets([
-                tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
-                tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir { file_name: Some("ums".into()) }),
-                tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Webview),
-            ])
-            .build())
+        .plugin(
+            tauri_plugin_log::Builder::new()
+                .targets([
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
+                        file_name: Some("ums".into()),
+                    }),
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Webview),
+                ])
+                .build(),
+        )
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .manage(AppState {
             watchers: Mutex::new(HashMap::new()),
             pending_uploads: Mutex::new(HashMap::new()),
@@ -2071,16 +2767,46 @@ pub fn run() {
             last_poll_at: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
-            list_files, list_local_files, create_folder, delete_object, get_share_url, read_local_file_as_base64,
-            cache_file_from_cloud, open_file_natively, clear_file_cache, upload_file, download_file, get_all_sync_configs,
-            save_sync_config, get_storage_usage, get_storage_quota, set_filelu_credentials, get_filelu_credentials_status,
-            clear_filelu_credentials, start_sync_for_user, stop_sync_for_user, send_it_alert, open_local_folder,
-            flush_pending_uploads, open_devtools,
-            get_company_profile, save_company_profile, check_compliance_alerts, upload_compliance_doc,
-            autentico_login, autentico_logout, autentico_validate, autentico_refresh, get_cached_user,
-            read_tasks, write_tasks, fetch_autentico_users,
-            read_calendar, write_calendar,
-            read_projects, write_projects
+            list_files,
+            list_local_files,
+            create_folder,
+            delete_object,
+            get_share_url,
+            read_local_file_as_base64,
+            cache_file_from_cloud,
+            open_file_natively,
+            clear_file_cache,
+            upload_file,
+            download_file,
+            get_all_sync_configs,
+            save_sync_config,
+            get_storage_usage,
+            get_storage_quota,
+            set_filelu_credentials,
+            get_filelu_credentials_status,
+            clear_filelu_credentials,
+            start_sync_for_user,
+            stop_sync_for_user,
+            send_it_alert,
+            open_local_folder,
+            flush_pending_uploads,
+            open_devtools,
+            get_company_profile,
+            save_company_profile,
+            check_compliance_alerts,
+            upload_compliance_doc,
+            autentico_login,
+            autentico_logout,
+            autentico_validate,
+            autentico_refresh,
+            get_cached_user,
+            read_tasks,
+            write_tasks,
+            fetch_autentico_users,
+            read_calendar,
+            write_calendar,
+            read_projects,
+            write_projects
         ])
         .setup(|app| {
             let _ = dotenvy::from_filename("../../.env");
@@ -2089,10 +2815,17 @@ pub fn run() {
             log("UMS backend ready");
             log(&format!(
                 "Reliability v1: {} (set UMS_RELIABILITY_V1=off in .env to roll back)",
-                if reliability_v1_enabled() { "ENABLED" } else { "DISABLED" }
+                if reliability_v1_enabled() {
+                    "ENABLED"
+                } else {
+                    "DISABLED"
+                }
             ));
             match get_admin_token() {
-                Ok(t) => log(&format!("Autentico admin token: LOADED ({} chars)", t.len())),
+                Ok(t) => log(&format!(
+                    "Autentico admin token: LOADED ({} chars)",
+                    t.len()
+                )),
                 Err(e) => log(&format!("Autentico admin token: MISSING — {}", e)),
             }
 
@@ -2111,15 +2844,29 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "quit" => app.exit(0),
-                    "show" => { if let Some(window) = app.get_webview_window("main") { let _ = window.show(); let _ = window.set_focus(); } }
+                    "show" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
                         let app = tray.app_handle();
-                        if let Some(window) = app.get_webview_window("main") { let _ = window.show(); let _ = window.set_focus(); }
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
                     }
-                }).build(app)?;
+                })
+                .build(app)?;
 
             // Flush loop (60s)
             let flush_handle = app.handle().clone();
@@ -2144,7 +2891,8 @@ pub fn run() {
                         !guard.is_empty()
                     };
                     if has_json {
-                        flush_pending_json(flush_handle.clone(), flush_handle.state::<AppState>()).await;
+                        flush_pending_json(flush_handle.clone(), flush_handle.state::<AppState>())
+                            .await;
                     }
 
                     flush_upload_queue(&flush_handle, &state, false).await;
@@ -2181,7 +2929,10 @@ pub fn run() {
                         continue;
                     }
 
-                    if matches!(level, BudgetLevel::Paused | BudgetLevel::LocalOnly | BudgetLevel::Blocked) {
+                    if matches!(
+                        level,
+                        BudgetLevel::Paused | BudgetLevel::LocalOnly | BudgetLevel::Blocked
+                    ) {
                         log(&format!("Poller skipped (budget level: {:?})", level));
                         tokio::time::sleep(Duration::from_secs(1800)).await;
                         continue;
@@ -2198,16 +2949,25 @@ pub fn run() {
 
                     let token = match get_credential(KEYRING_JWT) {
                         Ok(t) if !t.is_empty() => t,
-                        _ => { tokio::time::sleep(Duration::from_secs(1800)).await; continue; }
+                        _ => {
+                            tokio::time::sleep(Duration::from_secs(1800)).await;
+                            continue;
+                        }
                     };
                     let user = match verify_jwt(&token).and_then(|c| translate_to_user(&c)) {
                         Ok(u) => u,
-                        Err(_) => { tokio::time::sleep(Duration::from_secs(1800)).await; continue; }
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_secs(1800)).await;
+                            continue;
+                        }
                     };
                     let org_id = user.org.replace(" ", "_");
                     let (client, bucket) = match get_s3_client().await {
                         Ok(c) => c,
-                        Err(_) => { tokio::time::sleep(Duration::from_secs(1800)).await; continue; }
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_secs(1800)).await;
+                            continue;
+                        }
                     };
 
                     for (file_name, s3_path, event) in [
@@ -2216,7 +2976,10 @@ pub fn run() {
                         ("projects.json", "projects/projects.json", "projects"),
                     ] {
                         if is_dirty(&poll_handle, &org_id, file_name) {
-                            log(&format!("Poller skipping {} — dirty flag present", file_name));
+                            log(&format!(
+                                "Poller skipping {} — dirty flag present",
+                                file_name
+                            ));
                             continue;
                         }
 
@@ -2229,7 +2992,8 @@ pub fn run() {
                         }
 
                         let key = format!("{}/shared/{}", org_id, s3_path);
-                        let head = match client.head_object().bucket(&bucket).key(&key).send().await {
+                        let head = match client.head_object().bucket(&bucket).key(&key).send().await
+                        {
                             Ok(h) => h,
                             Err(_) => continue,
                         };
@@ -2238,7 +3002,11 @@ pub fn run() {
                             None => continue,
                         };
                         let meta_path = get_json_meta_path(&poll_handle, &org_id, file_name);
-                        if std::fs::read_to_string(&meta_path).unwrap_or_default().trim() == remote_etag {
+                        if std::fs::read_to_string(&meta_path)
+                            .unwrap_or_default()
+                            .trim()
+                            == remote_etag
+                        {
                             continue;
                         }
 
@@ -2249,7 +3017,8 @@ pub fn run() {
                             }
                         }
 
-                        let resp = match client.get_object().bucket(&bucket).key(&key).send().await {
+                        let resp = match client.get_object().bucket(&bucket).key(&key).send().await
+                        {
                             Ok(r) => r,
                             Err(_) => continue,
                         };
@@ -2261,9 +3030,13 @@ pub fn run() {
                             Ok(s) => s,
                             Err(_) => continue,
                         };
-                        if serde_json::from_str::<serde_json::Value>(&json).is_err() { continue; }
+                        if serde_json::from_str::<serde_json::Value>(&json).is_err() {
+                            continue;
+                        }
 
-                        if is_dirty(&poll_handle, &org_id, file_name) { continue; }
+                        if is_dirty(&poll_handle, &org_id, file_name) {
+                            continue;
+                        }
 
                         let local_path = get_shared_json_path(&poll_handle, &org_id, file_name);
                         if std::fs::write(&local_path, &json).is_ok() {
@@ -2288,11 +3061,17 @@ pub fn run() {
                 loop {
                     let token = match get_credential(KEYRING_JWT) {
                         Ok(t) if !t.is_empty() => t,
-                        _ => { tokio::time::sleep(Duration::from_secs(14400)).await; continue; }
+                        _ => {
+                            tokio::time::sleep(Duration::from_secs(14400)).await;
+                            continue;
+                        }
                     };
                     let user = match verify_jwt(&token).and_then(|c| translate_to_user(&c)) {
                         Ok(u) => u,
-                        Err(_) => { tokio::time::sleep(Duration::from_secs(14400)).await; continue; }
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_secs(14400)).await;
+                            continue;
+                        }
                     };
                     let org_id = user.org.replace(" ", "_");
                     poll_it_alerts_once(&alerts_handle, &org_id).await;
@@ -2303,7 +3082,10 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event { window.hide().unwrap(); api.prevent_close(); }
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                window.hide().unwrap();
+                api.prevent_close();
+            }
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
