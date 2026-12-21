@@ -6,15 +6,15 @@
 
 #![allow(dead_code)]
 
+use crate::{
+    check_read_allowed, format_s3_error, get_json_meta_path, get_s3_client, get_shared_json_path,
+    is_dirty, mark_dirty, reserve_write_budget, ApiBucket, AppState,
+};
 use aws_sdk_s3::primitives::ByteStream;
 use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager, State};
-use crate::{
-    check_read_allowed, format_s3_error, get_json_meta_path, get_s3_client,
-    get_shared_json_path, is_dirty, mark_dirty, reserve_write_budget, ApiBucket, AppState,
-};
 
 // ---------------------------------------------------------------------------
 // File registry
@@ -570,18 +570,102 @@ pub async fn seed_checklist_template(
     });
 
     let starters: Vec<(&str, &str, &str, &str, &str, &str)> = vec![
-        ("1", "CIPC Company Registration", "Company registration and authority", "attach_from_profile", "1", "CIPC"),
-        ("2", "Board Resolution Authorising Bid", "Company registration and authority", "sign_only", "1", "Internal"),
-        ("3", "SARS Tax Clearance Certificate (valid 12 months)", "Tax and statutory registration", "attach_from_profile", "1", "SARS eFiling"),
-        ("4", "B-BBEE Certificate (valid 12 months)", "B-BBEE and transformation", "attach_from_profile", "1", "SANAS agency"),
-        ("5", "Bank Confirmation Letter", "Financial capacity", "attach_from_profile", "1", "Bank"),
-        ("6", "Public Liability Insurance Certificate", "Insurance and labour compliance", "attach_from_profile", "1", "Broker"),
-        ("7", "COIDA Letter of Good Standing", "Insurance and labour compliance", "attach_from_profile", "1", "Compensation Fund"),
-        ("8", "Safety File / OHS Plan", "SHEQ", "attach_new", "1", "Internal"),
-        ("9", "Project References (3 minimum)", "Technical capability and experience", "attach_from_profile", "1", "Internal"),
-        ("10", "CVs of Key Personnel", "Technical capability and experience", "attach_from_profile", "1", "Internal"),
-        ("11", "Pricing Schedule", "Commercial and pricing", "pricing_data", "1", "Client form"),
-        ("12", "SBD 4 Declaration of Interest", "Declarations and client forms", "fill_and_sign", "1", "Client pack"),
+        (
+            "1",
+            "CIPC Company Registration",
+            "Company registration and authority",
+            "attach_from_profile",
+            "1",
+            "CIPC",
+        ),
+        (
+            "2",
+            "Board Resolution Authorising Bid",
+            "Company registration and authority",
+            "sign_only",
+            "1",
+            "Internal",
+        ),
+        (
+            "3",
+            "SARS Tax Clearance Certificate (valid 12 months)",
+            "Tax and statutory registration",
+            "attach_from_profile",
+            "1",
+            "SARS eFiling",
+        ),
+        (
+            "4",
+            "B-BBEE Certificate (valid 12 months)",
+            "B-BBEE and transformation",
+            "attach_from_profile",
+            "1",
+            "SANAS agency",
+        ),
+        (
+            "5",
+            "Bank Confirmation Letter",
+            "Financial capacity",
+            "attach_from_profile",
+            "1",
+            "Bank",
+        ),
+        (
+            "6",
+            "Public Liability Insurance Certificate",
+            "Insurance and labour compliance",
+            "attach_from_profile",
+            "1",
+            "Broker",
+        ),
+        (
+            "7",
+            "COIDA Letter of Good Standing",
+            "Insurance and labour compliance",
+            "attach_from_profile",
+            "1",
+            "Compensation Fund",
+        ),
+        (
+            "8",
+            "Safety File / OHS Plan",
+            "SHEQ",
+            "attach_new",
+            "1",
+            "Internal",
+        ),
+        (
+            "9",
+            "Project References (3 minimum)",
+            "Technical capability and experience",
+            "attach_from_profile",
+            "1",
+            "Internal",
+        ),
+        (
+            "10",
+            "CVs of Key Personnel",
+            "Technical capability and experience",
+            "attach_from_profile",
+            "1",
+            "Internal",
+        ),
+        (
+            "11",
+            "Pricing Schedule",
+            "Commercial and pricing",
+            "pricing_data",
+            "1",
+            "Client form",
+        ),
+        (
+            "12",
+            "SBD 4 Declaration of Interest",
+            "Declarations and client forms",
+            "fill_and_sign",
+            "1",
+            "Client pack",
+        ),
     ];
 
     let mut items: Vec<serde_json::Value> = Vec::new();
@@ -646,7 +730,10 @@ pub async fn submit_tender_round(
     let round = rounds_data
         .get_mut("rounds")
         .and_then(|v| v.as_array_mut())
-        .and_then(|arr| arr.iter_mut().find(|r| r.get("id").and_then(|v| v.as_str()) == Some(&round_id)))
+        .and_then(|arr| {
+            arr.iter_mut()
+                .find(|r| r.get("id").and_then(|v| v.as_str()) == Some(&round_id))
+        })
         .ok_or_else(|| format!("Round {} not found", round_id))?;
 
     let current_state = round.get("state").and_then(|v| v.as_str()).unwrap_or("");
@@ -679,7 +766,10 @@ pub async fn submit_tender_round(
                         && i.get("classification").and_then(|v| v.as_str())
                             == Some("verification_check")
                         && i.get("state").and_then(|v| v.as_str()) != Some("done")
-                        && i.get("deleted_at").and_then(|v| v.as_str()).map(|s| s.is_empty()).unwrap_or(true)
+                        && i.get("deleted_at")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.is_empty())
+                            .unwrap_or(true)
                 })
                 .count()
         })
@@ -700,7 +790,10 @@ pub async fn submit_tender_round(
                 .filter(|i| {
                     i.get("round_id").and_then(|v| v.as_str()) == Some(&round_id)
                         && i.get("state").and_then(|v| v.as_str()) == Some("blocked")
-                        && i.get("deleted_at").and_then(|v| v.as_str()).map(|s| s.is_empty()).unwrap_or(true)
+                        && i.get("deleted_at")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.is_empty())
+                            .unwrap_or(true)
                 })
                 .count()
         })
@@ -731,7 +824,11 @@ pub async fn submit_tender_round(
             if local_path.is_empty() || !Path::new(local_path).exists() {
                 continue;
             }
-            let file_id = f.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let file_id = f
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let file_name = f
                 .get("file_name")
                 .and_then(|v| v.as_str())
@@ -818,7 +915,10 @@ pub async fn submit_tender_round(
         read_tenders_file_raw(&app, &state, &org_id, "tender_receipts.json", false).await?;
     let mut receipts_data: serde_json::Value =
         serde_json::from_str(&receipts_json).map_err(|e| e.to_string())?;
-    if let Some(arr) = receipts_data.get_mut("receipts").and_then(|v| v.as_array_mut()) {
+    if let Some(arr) = receipts_data
+        .get_mut("receipts")
+        .and_then(|v| v.as_array_mut())
+    {
         arr.push(receipt);
     }
 
@@ -862,7 +962,10 @@ pub async fn unsubmit_tender_round(
     let round = rounds_data
         .get_mut("rounds")
         .and_then(|v| v.as_array_mut())
-        .and_then(|arr| arr.iter_mut().find(|r| r.get("id").and_then(|v| v.as_str()) == Some(&round_id)))
+        .and_then(|arr| {
+            arr.iter_mut()
+                .find(|r| r.get("id").and_then(|v| v.as_str()) == Some(&round_id))
+        })
         .ok_or_else(|| format!("Round {} not found", round_id))?;
 
     let current_state = round.get("state").and_then(|v| v.as_str()).unwrap_or("");
@@ -893,7 +996,10 @@ pub async fn unsubmit_tender_round(
         read_tenders_file_raw(&app, &state, &org_id, "tender_receipts.json", false).await?;
     let mut receipts_data: serde_json::Value =
         serde_json::from_str(&receipts_json).map_err(|e| e.to_string())?;
-    if let Some(arr) = receipts_data.get_mut("receipts").and_then(|v| v.as_array_mut()) {
+    if let Some(arr) = receipts_data
+        .get_mut("receipts")
+        .and_then(|v| v.as_array_mut())
+    {
         for r in arr.iter_mut() {
             if r.get("round_id").and_then(|v| v.as_str()) == Some(&round_id) {
                 r["superseded"] = serde_json::Value::Bool(true);
@@ -951,7 +1057,10 @@ pub async fn record_round_outcome(
     let round = rounds_data
         .get_mut("rounds")
         .and_then(|v| v.as_array_mut())
-        .and_then(|arr| arr.iter_mut().find(|r| r.get("id").and_then(|v| v.as_str()) == Some(&round_id)))
+        .and_then(|arr| {
+            arr.iter_mut()
+                .find(|r| r.get("id").and_then(|v| v.as_str()) == Some(&round_id))
+        })
         .ok_or_else(|| format!("Round {} not found", round_id))?;
 
     let current_state = round.get("state").and_then(|v| v.as_str()).unwrap_or("");
