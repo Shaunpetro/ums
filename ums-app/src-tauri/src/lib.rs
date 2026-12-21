@@ -1,9 +1,10 @@
 // Path: ums-app/src-tauri/src/lib.rs
 // Purpose: Tauri backend with budget-guarded batch sync, dirty-flag persistence,
-// single-instance enforcement, merge-on-write conflict resolution, and live pipelines.
+// single-instance enforcement, merge-on-write conflict resolution, live pipelines,
+// Windows autostart, backend WAV audio (startup chime + notification), and OS toast.
 // Reliability v1 behavior is toggled via UMS_RELIABILITY_V1 env var (default: enabled).
 // Set UMS_RELIABILITY_V1=off in .env to roll back to 0.3.0 behavior at runtime.
-// Version: 0.4.0
+// Version: 0.4.4
 
 mod merge;
 mod rbac;
@@ -25,13 +26,18 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State, WindowEvent};
+use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_notification::NotificationExt;
 use walkdir::WalkDir;
+
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 
 // --- KEYRING ---
 const KEYRING_SERVICE: &str = "com.petro-malamule.ums-app";
@@ -46,6 +52,37 @@ const BUDGET_ACTIVE_MAX: u32 = 450;
 const BUDGET_TENDERS_MAX: u32 = 200;
 const BUDGET_INVOICING_MAX: u32 = 200;
 const BUDGET_RESERVE_MAX: u32 = 150;
+
+// --- AUDIO (DEC-066) ---
+const STARTUP_WAV: &[u8] = include_bytes!("../resources/audio/startup.wav");
+const NOTIFY_WAV: &[u8] = include_bytes!("../resources/audio/notification.wav");
+static STARTUP_CHIME_PLAYED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+fn play_wav(wav: &'static [u8]) {
+    unsafe {
+        PlaySoundW(
+            wav.as_ptr() as *const u16,
+            std::ptr::null_mut(),
+            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn play_wav(_wav: &'static [u8]) {}
+
+fn play_startup_chime_once() {
+    if STARTUP_CHIME_PLAYED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    play_wav(STARTUP_WAV);
+}
+
+fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
+    let _ = app.notification().builder().title(title).body(body).show();
+    play_wav(NOTIFY_WAV);
+}
 
 fn keyring_entry(name: &str) -> Result<Entry, String> {
     Entry::new(KEYRING_SERVICE, name).map_err(|e| format!("Keyring init failed: {}", e))
@@ -903,10 +940,19 @@ fn requeue_dirty_pipelines(app: &tauri::AppHandle, state: &AppState, org_id: &st
         ("tender_engagements.json", "tenders/tender_engagements.json"),
         ("tender_rounds.json", "tenders/tender_rounds.json"),
         ("tender_subprojects.json", "tenders/tender_subprojects.json"),
-        ("tender_checklist_items.json", "tenders/tender_checklist_items.json"),
+        (
+            "tender_checklist_items.json",
+            "tenders/tender_checklist_items.json",
+        ),
         ("tender_clients.json", "tenders/tender_clients.json"),
-        ("checklist_templates.json", "tenders/checklist_templates.json"),
-        ("checklist_template_items.json", "tenders/checklist_template_items.json"),
+        (
+            "checklist_templates.json",
+            "tenders/checklist_templates.json",
+        ),
+        (
+            "checklist_template_items.json",
+            "tenders/checklist_template_items.json",
+        ),
         ("tender_receipts.json", "tenders/tender_receipts.json"),
         ("tender_files.json", "tenders/tender_files.json"),
     ];
@@ -1566,12 +1612,7 @@ async fn poll_it_alerts_once(app: &tauri::AppHandle, org_id: &str) {
                                     .unwrap_or("User")
                                     .replace(".json", "")
                             );
-                            let _ = app
-                                .notification()
-                                .builder()
-                                .title("Ubuveil IT Support")
-                                .body(&msg)
-                                .show();
+                            notify(app, "Ubuveil IT Support", &msg);
                             new_last = key.clone();
                         }
                     }
@@ -2011,7 +2052,10 @@ async fn refresh_compliance_cache(
     let profile_val: serde_json::Value =
         serde_json::from_str(&profile_json).unwrap_or(serde_json::json!({}));
     let mut referenced_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    if let Some(docs) = profile_val.get("compliance_docs").and_then(|v| v.as_array()) {
+    if let Some(docs) = profile_val
+        .get("compliance_docs")
+        .and_then(|v| v.as_array())
+    {
         for family in docs {
             if let Some(versions) = family.get("versions").and_then(|v| v.as_array()) {
                 let mut best: Option<(String, String)> = None;
@@ -2098,7 +2142,6 @@ async fn refresh_compliance_cache(
         }
     }
 
-    // GC files no longer referenced.
     for entry in &manifest.files {
         if !referenced_keys.contains(&entry.file_key) {
             let _ = std::fs::remove_file(&entry.local_path);
@@ -2133,7 +2176,10 @@ fn resolve_compliance_file(
     };
     let profile_val: serde_json::Value =
         serde_json::from_str(&profile_json).map_err(|e| e.to_string())?;
-    let docs = match profile_val.get("compliance_docs").and_then(|v| v.as_array()) {
+    let docs = match profile_val
+        .get("compliance_docs")
+        .and_then(|v| v.as_array())
+    {
         Some(d) => d,
         None => return Ok(None),
     };
@@ -2191,7 +2237,6 @@ async fn get_company_profile(
     state: State<'_, AppState>,
     org_id: String,
 ) -> Result<String, String> {
-    // Prefer local cache (populated by the daily refresh or a prior save).
     let cached_path = compliance_cache_profile_path(&app, &org_id);
     if cached_path.exists() {
         if let Ok(s) = std::fs::read_to_string(&cached_path) {
@@ -2200,7 +2245,6 @@ async fn get_company_profile(
             }
         }
     }
-    // Cache miss: fall back to S3.
     check_read_allowed(&state, ApiBucket::Active)?;
     let (client, bucket) = get_s3_client().await?;
     let key = format!("{}/company_profile.json", org_id);
@@ -2227,10 +2271,6 @@ async fn save_company_profile(
     org_id: String,
     profile_json: String,
 ) -> Result<(), String> {
-    // PUT to S3 first. If it fails, do not update the cache, so the cache
-    // always matches what other devices would see. Trade-off: a network
-    // failure means the edit is not persisted on this PC either, and the
-    // user retries. A retry queue is Phase 5 (matches DEC-089).
     let _ = reserve_write_budget(&app, &state, ApiBucket::Active, 1)?;
     let (client, bucket) = get_s3_client().await?;
     let key = format!("{}/company_profile.json", org_id);
@@ -2245,7 +2285,6 @@ async fn save_company_profile(
         .await
         .map_err(format_s3_error)?;
 
-    // S3 succeeded. Update the local cache to match.
     let _ = std::fs::write(compliance_cache_profile_path(&app, &org_id), &profile_json);
     Ok(())
 }
@@ -2585,6 +2624,7 @@ async fn autentico_login(
     let claims = verify_jwt(&token)?;
     let user = translate_to_user(&claims)?;
     set_credential(KEYRING_JWT, &token)?;
+    play_startup_chime_once();
     *state.sync_mode.lock().unwrap() = SyncMode::Active;
 
     if let Err(e) = fetch_validate_and_cache_server_time(&app, &client, &base_url, &token).await {
@@ -2734,7 +2774,9 @@ async fn get_cached_user(app: tauri::AppHandle) -> Result<Option<User>, String> 
             return Ok(None);
         }
     }
-    Ok(Some(translate_to_user(&claims)?))
+    let user = translate_to_user(&claims)?;
+    play_startup_chime_once();
+    Ok(Some(user))
 }
 
 // --- SHARED JSON PATH HELPERS ---
@@ -2754,11 +2796,7 @@ pub(crate) fn get_shared_json_path(
     path
 }
 
-pub(crate) fn get_json_meta_path(
-    app: &tauri::AppHandle,
-    org_id: &str,
-    file_name: &str,
-) -> PathBuf {
+pub(crate) fn get_json_meta_path(app: &tauri::AppHandle, org_id: &str, file_name: &str) -> PathBuf {
     let mut path = app
         .path()
         .app_config_dir()
@@ -3155,7 +3193,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
+            Some(vec!["--minimized"]),
         ))
         .manage(AppState {
             watchers: Mutex::new(HashMap::new()),
@@ -3237,6 +3275,31 @@ pub fn run() {
                     t.len()
                 )),
                 Err(e) => log(&format!("Autentico admin token: MISSING - {}", e)),
+            }
+
+            // Autostart (DEC-045, DEC-066). Skip in dev builds so we do not
+            // register a registry entry pointing at target/debug.
+            let minimized = std::env::args().any(|a| a == "--minimized");
+            if !cfg!(debug_assertions) && !app.autolaunch().is_enabled().unwrap_or(false) {
+                if let Err(e) = app.autolaunch().enable() {
+                    log(&format!("Autostart enable failed: {}", e));
+                } else {
+                    log("Autostart enabled (Task Scheduler via registry)");
+                }
+            }
+            log(&format!(
+                "Launch mode: {}",
+                if minimized {
+                    "minimized (tray)"
+                } else {
+                    "visible"
+                }
+            ));
+            if !minimized {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
             }
 
             let loaded_budget = load_budget(app.handle());
@@ -3384,10 +3447,26 @@ pub fn run() {
                         ("tasks.json", "tasks/tasks.json", "tasks"),
                         ("events.json", "calendar/events.json", "calendar"),
                         ("projects.json", "projects/projects.json", "projects"),
-                        ("tender_engagements.json", "tenders/tender_engagements.json", "tenders"),
-                        ("tender_rounds.json", "tenders/tender_rounds.json", "tenders"),
-                        ("tender_subprojects.json", "tenders/tender_subprojects.json", "tenders"),
-                        ("tender_checklist_items.json", "tenders/tender_checklist_items.json", "tenders"),
+                        (
+                            "tender_engagements.json",
+                            "tenders/tender_engagements.json",
+                            "tenders",
+                        ),
+                        (
+                            "tender_rounds.json",
+                            "tenders/tender_rounds.json",
+                            "tenders",
+                        ),
+                        (
+                            "tender_subprojects.json",
+                            "tenders/tender_subprojects.json",
+                            "tenders",
+                        ),
+                        (
+                            "tender_checklist_items.json",
+                            "tenders/tender_checklist_items.json",
+                            "tenders",
+                        ),
                         ("tender_files.json", "tenders/tender_files.json", "tenders"),
                     ] {
                         if is_dirty(&poll_handle, &org_id, file_name) {

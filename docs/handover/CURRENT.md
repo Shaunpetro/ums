@@ -3,8 +3,8 @@
 **Stage:** 11 - Tenders Pipeline
 **Phase:** 2 - Tenders Foundation (complete, pending test gate)
 **Status:** Test gate in progress
-**Last updated:** 2026-12-17
-**Version:** 0.4.0
+**Last updated:** 2026-12-21
+**Version:** 0.4.4
 **Baseline prior:** 0.3.8
 **Rules version:** v2.0
 
@@ -19,6 +19,7 @@
 - **Compliance cache (new, 0.4.0)**: local profile JSON, local compliance files, daily check on first launch, `Refresh Cache` button in Company Profile, cache status visible.
 - **Email template escaping (new, 0.4.0)**: attribute values escaped, `safeUrl` rejects `javascript:`/`data:`/`vbscript:`.
 - **Capabilities**: `admin:checklist` (super_admin, devops_admin, pm, pa), `read:money` (super_admin, devops_admin, finance_manager, pa, pm), `write:tenders` (super_admin, devops_admin, pa, technical_manager, pm).
+- **Audio + autostart (0.4.4, Stage 00a backfill)**: startup chime once per process on first auth, notification WAV on every OS toast (DEC-066), Windows autostart via tauri-plugin-autostart with --minimized flag to boot to tray (DEC-045).
 
 ## What is not live yet (Phase 3+)
 
@@ -40,6 +41,9 @@
 - [ ] Rollback tested (0.4.0 -> 0.3.8 -> 0.4.0)
 - [ ] SIG-2 line counts verified with `wc -l`
 - [ ] SIG-3 commit hashes recorded
+- [ ] Manual test: startup chime fires once on login (DEC-066)
+- [ ] Manual test: OS toast + notification sound fires on IT alert (DEC-066)
+- [ ] Manual test: autostart registers on installed build, boots to tray (DEC-045)
 
 ## Backlog blockers (unchanged from Stage 10)
 
@@ -77,6 +81,7 @@
 ## Where to look
 
 - Stage 11 Phase 2 handover: `docs/handovers/HANDOVER-STAGE-11-PHASE-2.md`
+- Audio/autostart asset spec: `docs/handover/00a-assets.md` (Section 7, rev 3)
 - Pre-change discussion: `docs/architecture/TENDERS.md`
 - Decisions: `docs/architecture/DECISIONS.md` (DEC-086 through DEC-089 added)
 - Backlog: `docs/backlog/BACKLOG.md`

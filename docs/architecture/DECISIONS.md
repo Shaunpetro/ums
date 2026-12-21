@@ -792,3 +792,42 @@ Summarised:
 
 Formal elevation to Rule 44 (mandatory across all future stages) can be
 proposed at Stage 11 close, per rule 20. Until then DEC-091 governs.
+
+
+---
+
+## DEC-066: Startup and notification audio
+
+**Decision:**
+
+UMS plays a short WAV startup chime once per process on the first authentication
+event (via AtomicBool guard), and a notification WAV on every OS toast. Both
+are played from the Rust backend via windows-sys PlaySoundW (winmm), not the
+webview. WAV bytes are embedded via include_bytes! from
+ums-app/src-tauri/resources/audio/. Source copies live at assets/source/audio/
+for provenance per Rule 41 spirit.
+
+The startup chime fires from get_cached_user (returning Some) or autentico_login
+(success), whichever first succeeds. The AtomicBool ensures once per process.
+A boot-to-tray launch with no cached user does NOT chime until the user logs in,
+avoiding noise at Windows login.
+
+Sound is event-driven only (per DEC-064). No timer plays audio.
+
+Settings toggle (sound_startup, sound_notifications) is deferred to Stage 12
+under DEC-052's localStorage persistence pattern. Sound is always-on for the Stage 00a backfill.
+
+windows-sys was chosen over rodio because DEC-013 restricts Phase 1 to
+Windows-only, and PlaySoundW is one FFI call, WAV-only, no codec licensing.
+Rodio was rejected as over-engineered for two short WAVs (DEC non-goal 5).
+
+**Reason:** DEC-045 minimizes the window to tray; the webview cannot reliably
+play audio while hidden or unfocused. Backend PlaySoundW survives tray-minimize.
+WAV-only avoids codec licensing risk.
+
+**Locked:** pending (needs Shaunpetro sign-off and Rule 40 entry in handover)
+**Date:** 2026-12-21
+**Signed off by:** Shaunpetro (pending)
+**Related:** Builds on DEC-004 (notification plugin), DEC-045 (tray lifecycle),
+DEC-052 (settings persistence pattern). Adds dependency windows-sys (Rule 19/40).
+**Asset IDs:** S00-A01 (startup chime), S00-A02 (notification chime)

@@ -2,7 +2,7 @@
 
 [package]
 name = "ums-app"
-version = "0.4.3"
+version = "0.4.4"
 description = "Ubuveil Management System"
 authors = ["Petro Malamule"]
 edition = "2021"
@@ -38,3 +38,6 @@ base64 = "0.22"
 log = "0.4"
 jsonwebtoken = "9"
 reqwest = { version = "0.13", features = ["json"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Media_Audio"] }

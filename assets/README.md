@@ -159,3 +159,66 @@ All SVGs in `assets/source/branding/` are official brand assets of ATG DesEng (P
 - **2026-10-28 (rev 3):** Extracted U emblem from `logo-horizontal-color.svg` for `icon.svg`, `tray-icon.svg`, new `favicon.svg`. Added `logo-vertical-white.svg`. Removed `logo-primary.svg` and `logo-dark.svg` (navy/gold placeholders, superseded).
 - **2026-10-28 (rev 4):** Inkscape 1.4.4 ships without `rsvg-convert.exe`. Replaced render commands with native `inkscape.exe`. Added `assets/render.ps1` as the single entry point for raster exports.
 - **2026-10-28 (rev 5):** Hardened `render.ps1` with `--batch-process` and stderr capture to fix Inkscape 1.4 Windows CLI race. Pipeline verified: all 8 exports succeed. `ubuveil-ico.svg` from the invoice project reviewed and rejected as an icon source (presentation artboard, not production asset).
+
+- **2026-12-21 (rev 3):** Added Section 7 (audio assets, Stage 00a backfill, DEC-066). Two WAV chimes (`S00-A01` startup, `S00-A02` notification) authored/scouted by Petro Malamule. Added `windows-sys 0.59` dependency entry. Existing SVG entries in Sections 2-3 left without `SXX-AYY` IDs (pre-existing gap, out of scope for this backfill).
+
+---
+
+## Audio assets (Stage 11)
+
+Rule 41 wording is "visual assets"; audio is technically outside its literal
+scope. Documented here in the spirit of Rule 41 for provenance and generation
+traceability.
+
+| ID | Name | Source | Target | Generation command | Stage |
+|---|---|---|---|---|---|
+| S11-A01 | startup chime | assets/source/audio/startup.wav | ums-app/src-tauri/resources/audio/startup.wav | ffmpeg -y -i assets/source/audio/startup.wav -acodec pcm_s16le -ar 44100 -ac 2 ums-app/src-tauri/resources/audio/startup.wav | Stage 11 |
+| S11-A02 | notification chime | assets/source/audio/notification.wav | ums-app/src-tauri/resources/audio/notification.wav | ffmpeg -y -i assets/source/audio/notification.wav -acodec pcm_s16le -ar 44100 -ac 2 ums-app/src-tauri/resources/audio/notification.wav | Stage 11 |
+
+Source format: pcm_s24le, 44100 Hz, stereo (startup); pcm_s16le, 44100 Hz, stereo (notification).
+Target format: pcm_s16le, 44100 Hz, stereo (both; PlaySoundW requires PCM 16-bit).
+Provenance: authored/scouted by Petro Malamule (ATG). License: [fill in].
+Source URL: [fill in if third-party].
+
+
+---
+
+## Section 7: Audio assets (rev 3, Stage 00a backfill, DEC-066)
+
+Two audio assets added 2026-12-21 for backend chimes. Rule 41 wording covers
+visual assets; audio is documented here in the spirit of Rule 41 for provenance
+and generation traceability. IDs follow Rule 42 format.
+
+| ID | Name | Source | Target | Generation command |
+|---|---|---|---|---|
+| S00-A01 | startup chime | assets/source/audio/startup.wav | ums-app/src-tauri/resources/audio/startup.wav | ffmpeg -y -i assets/source/audio/startup.wav -acodec pcm_s16le -ar 44100 -ac 2 ums-app/src-tauri/resources/audio/startup.wav |
+| S00-A02 | notification chime | assets/source/audio/notification.wav | ums-app/src-tauri/resources/audio/notification.wav | ffmpeg -y -i assets/source/audio/notification.wav -acodec pcm_s16le -ar 44100 -ac 2 ums-app/src-tauri/resources/audio/notification.wav |
+
+Source format: pcm_s24le, 44100 Hz stereo (startup); pcm_s16le, 44100 Hz stereo
+(notification). Target format: pcm_s16le, 44100 Hz stereo (both). PlaySoundW
+requires uncompressed PCM 16-bit; the target is the playable format.
+
+### Runtime dependency (DEC-066, Rule 19/40)
+
+- Crate: `windows-sys` v0.59
+- Features: `Win32_Media_Audio`
+- Platform: `cfg(target_os = "windows")` only
+- Purpose: `PlaySoundW` for startup and notification WAVs (DEC-066)
+- License: MIT OR Apache-2.0
+- Added: Stage 00a backfill, 2026-12-21
+- Sign-off: Shaunpetro (pending)
+- Rationale: one FFI call, no codec licensing, matches Windows-only Phase 1
+  (DEC-013). See DEC-066 for full reasoning.
+
+### Provenance
+
+Authored/scouted by Petro Malamule (ATG). Copyright: Ubuveil Apps (c) 2025/6
+by Petro@ATG. License: proprietary to ATG DesEng (PTY) LTD. No third-party
+source; no attribution required.
+
+### Playback semantics
+
+Startup chime fires from `get_cached_user` (Some) or `autentico_login`
+(success), whichever first succeeds. `AtomicBool` ensures once per process. A
+boot-to-tray launch with no cached user does not chime until first login. Toast
+sound plays alongside every OS toast. No timer plays audio (per DEC-064).
