@@ -1,5 +1,6 @@
 // Path: ums-app/src/components/Layout/AppShell.tsx
 // Purpose: Main layout with theme-aware company logo, compliance alerts, company switcher, sync mode banners, and tray-aware UI.
+// Version: 0.4.0
 
 import { Outlet, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { LayoutDashboard, HardDrive, FileText, Receipt, Briefcase, CheckSquare, HelpCircle, Sun, Moon, Building2, LogOut, Activity, RefreshCw, ChevronDown, Settings, Plus, Check, AlertTriangle, XCircle, Calendar as CalendarIcon } from 'lucide-react';
@@ -52,11 +53,10 @@ export default function AppShell() {
     const [syncChecked, setSyncChecked] = useState(false);
     const [syncReady, setSyncReady] = useState(false);
     const [syncConfig, setSyncConfig] = useState<any>(null);
-    
-    // Storage state
+
     const [storageUsed, setStorageUsed] = useState<number>(0);
-    const [storageQuota, setStorageQuota] = useState<number>(10 * 1024 * 1024 * 1024); // Default 10GB (IDrive e2 free tier)
-    
+    const [storageQuota, setStorageQuota] = useState<number>(10 * 1024 * 1024 * 1024);
+
     const [isConnected, setIsConnected] = useState(true);
     const [apiError, setApiError] = useState<string | null>(null);
     const [pendingCount, setPendingCount] = useState(0);
@@ -66,8 +66,7 @@ export default function AppShell() {
     const [companyLogos, setCompanyLogos] = useState<{ light: string; dark: string }>({ light: '', dark: '' });
     const [resolvedLogo, setResolvedLogo] = useState<string>('');
     const logoCacheRef = useRef<Record<string, string>>({});
-    
-    // Offline Auth State
+
     const [authServerOffline, setAuthServerOffline] = useState(false);
 
     useEffect(() => {
@@ -123,7 +122,26 @@ export default function AppShell() {
             .catch(() => { setCredsSet(false); setCredChecked(true); });
     }, [user]);
 
-    // --- NEW: Auth Server Availability Poller ---
+    // --- Daily compliance cache check (Stage 11 pre-stage) ---
+    useEffect(() => {
+        if (!user?.org) return;
+        const orgId = user.org.replace(/ /g, '_');
+        const checkCache = async () => {
+            try {
+                const status = await invoke<{ needs_refresh: boolean }>('get_compliance_cache_status', { orgId });
+                if (status.needs_refresh) {
+                    await invoke('refresh_compliance_cache', { orgId, force: false });
+                }
+            } catch (err) {
+                console.warn('Compliance cache check failed:', err);
+            }
+        };
+        checkCache();
+        const interval = setInterval(checkCache, 60 * 60 * 1000);
+        return () => clearInterval(interval);
+    }, [user?.org]);
+
+    // --- Auth Server Availability Poller ---
     useEffect(() => {
         if (!user) return;
         const checkAuthServer = async () => {
@@ -136,7 +154,7 @@ export default function AppShell() {
             }
         };
         checkAuthServer();
-        const interval = setInterval(checkAuthServer, 60000); // Check every minute
+        const interval = setInterval(checkAuthServer, 60000);
         return () => clearInterval(interval);
     }, [user]);
 
@@ -164,11 +182,9 @@ export default function AppShell() {
         if (!credsSet) return;
         const checkConnection = async () => {
             try {
-                // Fetch the configured quota from the backend
                 const quota = await invoke<number>('get_storage_quota').catch(() => 10 * 1024 * 1024 * 1024);
                 setStorageQuota(quota);
 
-                // Fetch the current usage
                 const bytes = await invoke<number>('get_storage_usage');
                 setStorageUsed(bytes);
                 setIsConnected(true);
@@ -180,14 +196,14 @@ export default function AppShell() {
                 else if (errStr.includes("limit exceeded")) msg = "S3 API limit exceeded.";
                 else if (errStr.includes("dispatch failure") || errStr.includes("network") || errStr.includes("connect")) msg = "Network error.";
                 else if (errStr.includes("storage is full") || errStr.includes("StorageLimitExceeded")) msg = "Storage is full. Upgrade plan.";
-                
+
                 setIsConnected(false);
                 setApiError(msg);
             }
         };
-        
+
         checkConnection();
-        const interval = setInterval(checkConnection, 3600000); // 1 hour
+        const interval = setInterval(checkConnection, 3600000);
         return () => clearInterval(interval);
     }, [credsSet]);
 
@@ -209,7 +225,7 @@ export default function AppShell() {
                     toast(`Compliance alert: ${parts.join(', ')}. Open Company Profile to review.`, 'error');
                 }
             })
-            .catch(() => { /* silent */ });
+            .catch(() => { });
     }, [user, toast]);
 
     useEffect(() => {
@@ -403,7 +419,7 @@ export default function AppShell() {
             </aside>
 
             <main className="main-content" style={{ display: 'flex', flexDirection: 'column' }}>
-                
+
                 {syncMode === 'upload_only' && (
                     <div style={{ background: 'rgba(245, 171, 130, 0.15)', border: '1px solid var(--ubv-warning)', color: 'var(--ubv-warning)', padding: '12px 24px', borderRadius: '8px', display: 'flex', alignItems: 'center', gap: '12px', margin: '0 16px 16px 16px' }}>
                         <AlertTriangle size={20} />

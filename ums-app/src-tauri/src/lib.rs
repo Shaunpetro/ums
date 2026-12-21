@@ -3,9 +3,11 @@
 // single-instance enforcement, merge-on-write conflict resolution, and live pipelines.
 // Reliability v1 behavior is toggled via UMS_RELIABILITY_V1 env var (default: enabled).
 // Set UMS_RELIABILITY_V1=off in .env to roll back to 0.3.0 behavior at runtime.
+// Version: 0.4.0
 
 mod merge;
 mod rbac;
+mod tenders;
 
 use aws_config::BehaviorVersion;
 use aws_sdk_s3::config::{
@@ -77,10 +79,9 @@ fn get_credential_or_env(keyring_name: &str, env_name: &str) -> Result<String, S
 }
 
 // --- IMPROVED S3 ERROR FORMATTING ---
-fn format_s3_error<E: std::fmt::Debug>(e: E) -> String {
+pub(crate) fn format_s3_error<E: std::fmt::Debug>(e: E) -> String {
     let err_str = format!("{:?}", e);
 
-    // Specific AWS SDK Connection Errors
     if err_str.contains("HttpTimeoutError") || err_str.contains("Timeout") {
         return "Connection timed out. The cloud server is taking too long to respond.".to_string();
     }
@@ -90,8 +91,6 @@ fn format_s3_error<E: std::fmt::Debug>(e: E) -> String {
     if err_str.contains("IncompleteMessage") || err_str.contains("Connection reset") {
         return "Upload interrupted. The connection dropped mid-transfer.".to_string();
     }
-
-    // Account & Credential Errors
     if err_str.contains("StorageLimitExceeded") || err_str.contains("Not enough storage") {
         return "Cloud storage is full. Delete files or upgrade your plan.".to_string();
     }
@@ -101,17 +100,13 @@ fn format_s3_error<E: std::fmt::Debug>(e: E) -> String {
     if err_str.contains("InvalidAccessKeyId") {
         return "Invalid Access Key. Please check your S3 credentials.".to_string();
     }
-
-    // File/Data Errors
     if err_str.contains("NoSuchKey") {
         return "File not found in cloud storage.".to_string();
     }
 
-    // Fallback
     "Cloud error. Check the app logs for technical details.".to_string()
 }
 
-// --- AUTENTICO ERROR FORMATTING ---
 fn format_auth_error(e: &reqwest::Error) -> String {
     if e.is_connect() {
         "Autentico server is offline or unreachable. Check the server PC and LAN connection."
@@ -119,7 +114,7 @@ fn format_auth_error(e: &reqwest::Error) -> String {
     } else if e.is_timeout() {
         "Autentico server is taking too long to respond (Timeout).".to_string()
     } else if e.is_request() {
-        "Autentico request failed — malformed response or connection drop.".to_string()
+        "Autentico request failed - malformed response or connection drop.".to_string()
     } else {
         format!("Auth connection failed: {}", e)
     }
@@ -283,23 +278,15 @@ fn build_http_client() -> reqwest::Client {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     } else {
-        // v0: no timeout (original behavior — can hang indefinitely on slow/down Autentico)
         reqwest::Client::new()
     }
 }
 
-// --- ADMIN TOKEN HELPER (fixes the "no embedded token" bug) ---
-// Priority:
-//   1. Runtime env var (populated by dotenvy from .env — dev workflow)
-//   2. Compile-time embedded value (populated by CI env var — release workflow)
-// Returns Err with an actionable message if both are empty.
 fn get_admin_token() -> Result<String, String> {
-    // Try every plausible .env location from src-tauri/
-    let _ = dotenvy::from_filename("../../.env"); // ← project root (the actual file)
-    let _ = dotenvy::from_filename("../.env"); // ums-app/ (safety)
-    let _ = dotenvy::from_filename(".env"); // src-tauri/ (safety)
+    let _ = dotenvy::from_filename("../../.env");
+    let _ = dotenvy::from_filename("../.env");
+    let _ = dotenvy::from_filename(".env");
 
-    // 1. Runtime lookup first (dev builds)
     if let Ok(v) = std::env::var("AUTENTICO_ADMIN_TOKEN") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
@@ -307,7 +294,6 @@ fn get_admin_token() -> Result<String, String> {
         }
     }
 
-    // 2. Compile-time embed fallback (release builds with CI secret)
     if let Some(v) = option_env!("AUTENTICO_ADMIN_TOKEN") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
@@ -378,7 +364,7 @@ fn bucket_for_key(key: &str) -> ApiBucket {
     }
 }
 
-fn reserve_write_budget(
+pub(crate) fn reserve_write_budget(
     app: &tauri::AppHandle,
     state: &AppState,
     bucket: ApiBucket,
@@ -443,7 +429,7 @@ fn reserve_poll_budget(
     Ok(())
 }
 
-fn check_read_allowed(state: &AppState, bucket: ApiBucket) -> Result<(), String> {
+pub(crate) fn check_read_allowed(state: &AppState, bucket: ApiBucket) -> Result<(), String> {
     let tracker = state.budget.lock().unwrap();
     let level = tracker.level_of(bucket);
     if matches!(level, BudgetLevel::LocalOnly | BudgetLevel::Blocked) {
@@ -473,9 +459,9 @@ fn reserve_poll_budget_via_state(
     Ok(())
 }
 
-// --- S3 CLIENT (with improved timeouts for WAN) ---
+// --- S3 CLIENT ---
 
-async fn get_s3_client() -> Result<(Client, String), String> {
+pub(crate) async fn get_s3_client() -> Result<(Client, String), String> {
     let _ = dotenvy::from_filename("../../.env");
     let _ = dotenvy::from_filename("../.env");
     let _ = dotenvy::from_filename(".env");
@@ -489,7 +475,6 @@ async fn get_s3_client() -> Result<(Client, String), String> {
 
     let creds = Credentials::new(access_key, secret_key, None, None, "ums-s3");
 
-    // Increase S3 timeouts for WAN (IDrive e2) cold starts
     let timeout_config = aws_sdk_s3::config::timeout::TimeoutConfig::builder()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(60))
@@ -897,7 +882,7 @@ fn get_dirty_path(app: &tauri::AppHandle, org_id: &str, file_name: &str) -> Path
     path
 }
 
-fn mark_dirty(app: &tauri::AppHandle, org_id: &str, file_name: &str) {
+pub(crate) fn mark_dirty(app: &tauri::AppHandle, org_id: &str, file_name: &str) {
     let path = get_dirty_path(app, org_id, file_name);
     let _ = std::fs::write(&path, Utc::now().to_rfc3339());
 }
@@ -906,7 +891,7 @@ fn clear_dirty(app: &tauri::AppHandle, org_id: &str, file_name: &str) {
     let _ = std::fs::remove_file(get_dirty_path(app, org_id, file_name));
 }
 
-fn is_dirty(app: &tauri::AppHandle, org_id: &str, file_name: &str) -> bool {
+pub(crate) fn is_dirty(app: &tauri::AppHandle, org_id: &str, file_name: &str) -> bool {
     get_dirty_path(app, org_id, file_name).exists()
 }
 
@@ -915,6 +900,15 @@ fn requeue_dirty_pipelines(app: &tauri::AppHandle, state: &AppState, org_id: &st
         ("tasks.json", "tasks/tasks.json"),
         ("events.json", "calendar/events.json"),
         ("projects.json", "projects/projects.json"),
+        ("tender_engagements.json", "tenders/tender_engagements.json"),
+        ("tender_rounds.json", "tenders/tender_rounds.json"),
+        ("tender_subprojects.json", "tenders/tender_subprojects.json"),
+        ("tender_checklist_items.json", "tenders/tender_checklist_items.json"),
+        ("tender_clients.json", "tenders/tender_clients.json"),
+        ("checklist_templates.json", "tenders/checklist_templates.json"),
+        ("checklist_template_items.json", "tenders/checklist_template_items.json"),
+        ("tender_receipts.json", "tenders/tender_receipts.json"),
+        ("tender_files.json", "tenders/tender_files.json"),
     ];
     let mut queued = 0u32;
     for (file_name, s3_path) in pipelines {
@@ -970,12 +964,30 @@ fn merge_payload_for_key(key: &str) -> (&'static str, &'static str) {
         ("events", "updated_at")
     } else if key.contains("/projects/") {
         ("projects", "updated_at")
+    } else if key.contains("/tenders/tender_engagements.json") {
+        ("engagements", "updated_at")
+    } else if key.contains("/tenders/tender_rounds.json") {
+        ("rounds", "updated_at")
+    } else if key.contains("/tenders/tender_subprojects.json") {
+        ("subprojects", "updated_at")
+    } else if key.contains("/tenders/tender_checklist_items.json") {
+        ("checklist_items", "updated_at")
+    } else if key.contains("/tenders/tender_clients.json") {
+        ("clients", "updated_at")
+    } else if key.contains("/tenders/checklist_templates.json") {
+        ("templates", "updated_at")
+    } else if key.contains("/tenders/checklist_template_items.json") {
+        ("template_items", "updated_at")
+    } else if key.contains("/tenders/tender_receipts.json") {
+        ("receipts", "updated_at")
+    } else if key.contains("/tenders/tender_files.json") {
+        ("files", "updated_at")
     } else {
         ("records", "updated_at")
     }
 }
 
-// --- BATCH SYNC (DEC-061 + DEC-065) ---
+// --- BATCH SYNC ---
 
 async fn flush_pending_json(app: tauri::AppHandle, state: State<'_, AppState>) {
     let pending: Vec<(String, String)> = {
@@ -1011,8 +1023,6 @@ async fn flush_pending_json(app: tauri::AppHandle, state: State<'_, AppState>) {
             }
         };
 
-        // Only a missing object may be written without merging. Any other failure
-        // re-queues, so a network error cannot overwrite the cloud copy.
         let fetched: Result<Option<String>, String> =
             match client.get_object().bucket(&bucket).key(&key).send().await {
                 Ok(resp) => match resp.body.collect().await {
@@ -1060,7 +1070,6 @@ async fn flush_pending_json(app: tauri::AppHandle, state: State<'_, AppState>) {
             Ok(resp) => {
                 let etag = resp.e_tag().unwrap_or_default().to_string();
                 if let Some((org_id, file_name)) = parse_key_to_org_file(&key) {
-                    // write_* holds this lock while saving, so the check below cannot race it.
                     let queue = state.pending_json_writes.lock().unwrap();
                     let local_path = get_shared_json_path(&app, &org_id, &file_name);
                     let unchanged = !queue.contains_key(&key)
@@ -1146,7 +1155,6 @@ async fn flush_upload_queue(app: &tauri::AppHandle, state: &AppState, force: boo
             ));
         }
     } else {
-        // v0: original drain-all behavior — failures silently dropped
         let files: Vec<(String, PathBuf)> = {
             let mut guard = state.pending_uploads.lock().unwrap();
             if force {
@@ -1835,8 +1843,364 @@ async fn download_file(
 }
 
 // --- COMPANY PROFILE & COMPLIANCE ---
+
+// ============================================================
+// COMPLIANCE CACHE (Stage 11 pre-stage)
+// Local cache of company_profile.json and compliance files.
+// Daily check on first launch; no network otherwise. Attach flows
+// read from the local manifest instead of S3.
+// ============================================================
+
+#[derive(Serialize, Deserialize, Clone)]
+struct ComplianceCacheFileEntry {
+    file_key: String,
+    file_name: String,
+    local_path: String,
+    size: u64,
+    downloaded_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct ComplianceCacheManifest {
+    last_checked_at: Option<String>,
+    #[serde(default)]
+    files: Vec<ComplianceCacheFileEntry>,
+}
+
+#[derive(Serialize)]
+struct ComplianceCacheStatus {
+    last_checked_at: Option<String>,
+    file_count: usize,
+    total_bytes: u64,
+    profile_cached: bool,
+    needs_refresh: bool,
+}
+
+fn compliance_cache_dir(app: &tauri::AppHandle, org_id: &str) -> PathBuf {
+    let mut path = app
+        .path()
+        .app_config_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    path.push("shared");
+    path.push(org_id);
+    path.push("compliance_cache");
+    let _ = std::fs::create_dir_all(&path);
+    path
+}
+
+fn compliance_cache_profile_path(app: &tauri::AppHandle, org_id: &str) -> PathBuf {
+    compliance_cache_dir(app, org_id).join("company_profile.json")
+}
+
+fn compliance_cache_manifest_path(app: &tauri::AppHandle, org_id: &str) -> PathBuf {
+    compliance_cache_dir(app, org_id).join("manifest.json")
+}
+
+fn compliance_cache_files_dir(app: &tauri::AppHandle, org_id: &str) -> PathBuf {
+    let p = compliance_cache_dir(app, org_id).join("files");
+    let _ = std::fs::create_dir_all(&p);
+    p
+}
+
+fn compliance_cache_file_path(app: &tauri::AppHandle, org_id: &str, file_key: &str) -> PathBuf {
+    let ext = Path::new(file_key)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("bin");
+    compliance_cache_files_dir(app, org_id).join(format!("{}.{}", cache_key(file_key), ext))
+}
+
+fn load_compliance_manifest(app: &tauri::AppHandle, org_id: &str) -> ComplianceCacheManifest {
+    let path = compliance_cache_manifest_path(app, org_id);
+    if let Ok(content) = std::fs::read_to_string(&path) {
+        if let Ok(m) = serde_json::from_str::<ComplianceCacheManifest>(&content) {
+            return m;
+        }
+    }
+    ComplianceCacheManifest {
+        last_checked_at: None,
+        files: Vec::new(),
+    }
+}
+
+fn save_compliance_manifest(
+    app: &tauri::AppHandle,
+    org_id: &str,
+    m: &ComplianceCacheManifest,
+) -> Result<(), String> {
+    let path = compliance_cache_manifest_path(app, org_id);
+    let json = serde_json::to_string_pretty(m).map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
-async fn get_company_profile(state: State<'_, AppState>, org_id: String) -> Result<String, String> {
+fn get_compliance_cache_status(
+    app: tauri::AppHandle,
+    org_id: String,
+) -> Result<ComplianceCacheStatus, String> {
+    let profile_cached = compliance_cache_profile_path(&app, &org_id).exists();
+    let manifest = load_compliance_manifest(&app, &org_id);
+    let total_bytes: u64 = manifest.files.iter().map(|f| f.size).sum();
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let needs_refresh = match &manifest.last_checked_at {
+        Some(ts) => ts.chars().take(10).collect::<String>() != today,
+        None => true,
+    };
+    Ok(ComplianceCacheStatus {
+        last_checked_at: manifest.last_checked_at,
+        file_count: manifest.files.len(),
+        total_bytes,
+        profile_cached,
+        needs_refresh,
+    })
+}
+
+#[tauri::command]
+async fn refresh_compliance_cache(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    org_id: String,
+    force: bool,
+) -> Result<ComplianceCacheStatus, String> {
+    let mut manifest = load_compliance_manifest(&app, &org_id);
+
+    if !force {
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        if let Some(ts) = &manifest.last_checked_at {
+            if ts.chars().take(10).collect::<String>() == today {
+                let profile_cached = compliance_cache_profile_path(&app, &org_id).exists();
+                let total_bytes: u64 = manifest.files.iter().map(|f| f.size).sum();
+                return Ok(ComplianceCacheStatus {
+                    last_checked_at: manifest.last_checked_at.clone(),
+                    file_count: manifest.files.len(),
+                    total_bytes,
+                    profile_cached,
+                    needs_refresh: false,
+                });
+            }
+        }
+    }
+
+    let _ = reserve_write_budget(&app, &state, ApiBucket::Active, 1)?;
+    let (client, bucket) = get_s3_client().await?;
+    let profile_key = format!("{}/company_profile.json", org_id);
+    let profile_json = match client
+        .get_object()
+        .bucket(&bucket)
+        .key(&profile_key)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let bytes = resp
+                .body
+                .collect()
+                .await
+                .map_err(|e| e.to_string())?
+                .into_bytes();
+            String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())?
+        }
+        Err(e) if e.as_service_error().is_some_and(|se| se.is_no_such_key()) => "{}".to_string(),
+        Err(e) => return Err(format_s3_error(e)),
+    };
+
+    std::fs::write(compliance_cache_profile_path(&app, &org_id), &profile_json)
+        .map_err(|e| format!("cache write failed: {}", e))?;
+
+    // Collect current (newest) version file_key per family.
+    let profile_val: serde_json::Value =
+        serde_json::from_str(&profile_json).unwrap_or(serde_json::json!({}));
+    let mut referenced_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(docs) = profile_val.get("compliance_docs").and_then(|v| v.as_array()) {
+        for family in docs {
+            if let Some(versions) = family.get("versions").and_then(|v| v.as_array()) {
+                let mut best: Option<(String, String)> = None;
+                for v in versions {
+                    let issued = v
+                        .get("issued_date")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let key = v
+                        .get("file_key")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    match &best {
+                        None => best = Some((issued, key)),
+                        Some((bi, _)) => {
+                            if issued > *bi {
+                                best = Some((issued, key));
+                            }
+                        }
+                    }
+                }
+                if let Some((_, k)) = best {
+                    referenced_keys.insert(k);
+                }
+            }
+        }
+    }
+
+    let existing_by_key: HashMap<String, ComplianceCacheFileEntry> = manifest
+        .files
+        .iter()
+        .map(|f| (f.file_key.clone(), f.clone()))
+        .collect();
+
+    let mut new_files: Vec<ComplianceCacheFileEntry> = Vec::new();
+    for key in &referenced_keys {
+        if let Some(existing) = existing_by_key.get(key) {
+            if Path::new(&existing.local_path).exists() {
+                new_files.push(existing.clone());
+                continue;
+            }
+        }
+        if reserve_write_budget(&app, &state, ApiBucket::Active, 1).is_err() {
+            log(&format!(
+                "Compliance cache: budget exhausted; skipping download of {}",
+                key
+            ));
+            continue;
+        }
+        match client.get_object().bucket(&bucket).key(key).send().await {
+            Ok(resp) => {
+                let bytes = resp
+                    .body
+                    .collect()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .into_bytes();
+                let local_path = compliance_cache_file_path(&app, &org_id, key);
+                std::fs::write(&local_path, &bytes).map_err(|e| e.to_string())?;
+                let file_name = Path::new(key)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                new_files.push(ComplianceCacheFileEntry {
+                    file_key: key.clone(),
+                    file_name,
+                    local_path: local_path.to_string_lossy().to_string(),
+                    size: bytes.len() as u64,
+                    downloaded_at: Utc::now().to_rfc3339(),
+                });
+            }
+            Err(e) => {
+                log(&format!(
+                    "Compliance cache: download failed for {} - {}",
+                    key, e
+                ));
+            }
+        }
+    }
+
+    // GC files no longer referenced.
+    for entry in &manifest.files {
+        if !referenced_keys.contains(&entry.file_key) {
+            let _ = std::fs::remove_file(&entry.local_path);
+        }
+    }
+
+    manifest.last_checked_at = Some(Utc::now().to_rfc3339());
+    manifest.files = new_files;
+    save_compliance_manifest(&app, &org_id, &manifest)?;
+
+    let total_bytes: u64 = manifest.files.iter().map(|f| f.size).sum();
+    Ok(ComplianceCacheStatus {
+        last_checked_at: manifest.last_checked_at.clone(),
+        file_count: manifest.files.len(),
+        total_bytes,
+        profile_cached: true,
+        needs_refresh: false,
+    })
+}
+
+#[tauri::command]
+fn resolve_compliance_file(
+    app: tauri::AppHandle,
+    org_id: String,
+    family_id: String,
+    version_id: Option<String>,
+) -> Result<Option<String>, String> {
+    let profile_path = compliance_cache_profile_path(&app, &org_id);
+    let profile_json = match std::fs::read_to_string(&profile_path) {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    let profile_val: serde_json::Value =
+        serde_json::from_str(&profile_json).map_err(|e| e.to_string())?;
+    let docs = match profile_val.get("compliance_docs").and_then(|v| v.as_array()) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let family = match docs
+        .iter()
+        .find(|f| f.get("id").and_then(|v| v.as_str()) == Some(family_id.as_str()))
+    {
+        Some(f) => f,
+        None => return Ok(None),
+    };
+    let versions = match family.get("versions").and_then(|v| v.as_array()) {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    let target_version = if let Some(vid) = &version_id {
+        versions
+            .iter()
+            .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(vid.as_str()))
+    } else {
+        versions.iter().max_by(|a, b| {
+            let da = a.get("issued_date").and_then(|v| v.as_str()).unwrap_or("");
+            let db = b.get("issued_date").and_then(|v| v.as_str()).unwrap_or("");
+            da.cmp(db)
+        })
+    };
+    let file_key = match target_version
+        .and_then(|v| v.get("file_key"))
+        .and_then(|v| v.as_str())
+    {
+        Some(k) if !k.is_empty() => k,
+        _ => return Ok(None),
+    };
+    let local_path = compliance_cache_file_path(&app, &org_id, file_key);
+    if local_path.exists() {
+        Ok(Some(local_path.to_string_lossy().to_string()))
+    } else {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+fn clear_compliance_cache(app: tauri::AppHandle, org_id: String) -> Result<(), String> {
+    let dir = compliance_cache_dir(&app, &org_id);
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    Ok(())
+}
+
+// --- END COMPLIANCE CACHE ---
+
+#[tauri::command]
+async fn get_company_profile(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    org_id: String,
+) -> Result<String, String> {
+    // Prefer local cache (populated by the daily refresh or a prior save).
+    let cached_path = compliance_cache_profile_path(&app, &org_id);
+    if cached_path.exists() {
+        if let Ok(s) = std::fs::read_to_string(&cached_path) {
+            if !s.is_empty() {
+                return Ok(s);
+            }
+        }
+    }
+    // Cache miss: fall back to S3.
     check_read_allowed(&state, ApiBucket::Active)?;
     let (client, bucket) = get_s3_client().await?;
     let key = format!("{}/company_profile.json", org_id);
@@ -1848,7 +2212,9 @@ async fn get_company_profile(state: State<'_, AppState>, org_id: String) -> Resu
                 .await
                 .map_err(|e| e.to_string())?
                 .into_bytes();
-            String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())
+            let s = String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())?;
+            let _ = std::fs::write(&cached_path, &s);
+            Ok(s)
         }
         Err(_) => Ok("{}".to_string()),
     }
@@ -1861,10 +2227,14 @@ async fn save_company_profile(
     org_id: String,
     profile_json: String,
 ) -> Result<(), String> {
+    // PUT to S3 first. If it fails, do not update the cache, so the cache
+    // always matches what other devices would see. Trade-off: a network
+    // failure means the edit is not persisted on this PC either, and the
+    // user retries. A retry queue is Phase 5 (matches DEC-089).
     let _ = reserve_write_budget(&app, &state, ApiBucket::Active, 1)?;
     let (client, bucket) = get_s3_client().await?;
     let key = format!("{}/company_profile.json", org_id);
-    let body = ByteStream::from(profile_json.into_bytes());
+    let body = ByteStream::from(profile_json.clone().into_bytes());
     client
         .put_object()
         .bucket(bucket)
@@ -1874,6 +2244,9 @@ async fn save_company_profile(
         .send()
         .await
         .map_err(format_s3_error)?;
+
+    // S3 succeeded. Update the local cache to match.
+    let _ = std::fs::write(compliance_cache_profile_path(&app, &org_id), &profile_json);
     Ok(())
 }
 
@@ -1886,23 +2259,33 @@ struct ComplianceAlert {
 
 #[tauri::command]
 async fn check_compliance_alerts(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     org_id: String,
 ) -> Result<Vec<ComplianceAlert>, String> {
-    check_read_allowed(&state, ApiBucket::Active)?;
-    let (client, bucket) = get_s3_client().await?;
-    let key = format!("{}/company_profile.json", org_id);
-    let resp = match client.get_object().bucket(&bucket).key(&key).send().await {
-        Ok(r) => r,
-        Err(_) => return Ok(vec![]),
+    let cached_path = compliance_cache_profile_path(&app, &org_id);
+    let json_str = if cached_path.exists() {
+        std::fs::read_to_string(&cached_path).unwrap_or_else(|_| "{}".to_string())
+    } else {
+        check_read_allowed(&state, ApiBucket::Active)?;
+        let (client, bucket) = get_s3_client().await?;
+        let key = format!("{}/company_profile.json", org_id);
+        match client.get_object().bucket(&bucket).key(&key).send().await {
+            Ok(resp) => {
+                let bytes = resp
+                    .body
+                    .collect()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .into_bytes();
+                let s = String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| "{}".to_string());
+                let _ = std::fs::write(&cached_path, &s);
+                s
+            }
+            Err(_) => return Ok(vec![]),
+        }
     };
-    let bytes = resp
-        .body
-        .collect()
-        .await
-        .map_err(|e| e.to_string())?
-        .into_bytes();
-    let json: serde_json::Value = match serde_json::from_slice(&bytes) {
+    let json: serde_json::Value = match serde_json::from_str(&json_str) {
         Ok(v) => v,
         Err(_) => return Ok(vec![]),
     };
@@ -2282,10 +2665,6 @@ async fn autentico_logout(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
-// Internal token refresh. Shared by `autentico_refresh` (command) and
-// `autentico_validate` (hotfix for F7: refresh while valid so the token
-// never expires on an unattended home PC). Sets sync_mode to Active on
-// success, matching the previous command behavior.
 async fn refresh_token_internal(app: &tauri::AppHandle) -> Result<(String, User), String> {
     let token = get_credential(KEYRING_JWT).map_err(|_| "No session".to_string())?;
     if token.is_empty() {
@@ -2359,7 +2738,11 @@ async fn get_cached_user(app: tauri::AppHandle) -> Result<Option<User>, String> 
 }
 
 // --- SHARED JSON PATH HELPERS ---
-fn get_shared_json_path(app: &tauri::AppHandle, org_id: &str, file_name: &str) -> PathBuf {
+pub(crate) fn get_shared_json_path(
+    app: &tauri::AppHandle,
+    org_id: &str,
+    file_name: &str,
+) -> PathBuf {
     let mut path = app
         .path()
         .app_config_dir()
@@ -2371,7 +2754,11 @@ fn get_shared_json_path(app: &tauri::AppHandle, org_id: &str, file_name: &str) -
     path
 }
 
-fn get_json_meta_path(app: &tauri::AppHandle, org_id: &str, file_name: &str) -> PathBuf {
+pub(crate) fn get_json_meta_path(
+    app: &tauri::AppHandle,
+    org_id: &str,
+    file_name: &str,
+) -> PathBuf {
     let mut path = app
         .path()
         .app_config_dir()
@@ -2525,11 +2912,11 @@ async fn fetch_autentico_users() -> Result<String, String> {
     if !resp.status().is_success() {
         let status = resp.status();
         let hint = if status.as_u16() == 401 {
-            " (token rejected by Autentico — regenerate via CLI or verify DB)"
+            " (token rejected by Autentico - regenerate via CLI or verify DB)"
         } else if status.as_u16() == 403 {
             " (token lacks permission for /admin/users)"
         } else if status.as_u16() >= 500 {
-            " (Autentico server error — check its terminal/logs)"
+            " (Autentico server error - check its terminal/logs)"
         } else {
             ""
         };
@@ -2807,6 +3194,10 @@ pub fn run() {
             save_company_profile,
             check_compliance_alerts,
             upload_compliance_doc,
+            get_compliance_cache_status,
+            refresh_compliance_cache,
+            resolve_compliance_file,
+            clear_compliance_cache,
             autentico_login,
             autentico_logout,
             autentico_validate,
@@ -2818,7 +3209,14 @@ pub fn run() {
             read_calendar,
             write_calendar,
             read_projects,
-            write_projects
+            write_projects,
+            tenders::read_tenders_file,
+            tenders::write_tenders_file,
+            tenders::upload_tenders_file,
+            tenders::seed_checklist_template,
+            tenders::submit_tender_round,
+            tenders::unsubmit_tender_round,
+            tenders::record_round_outcome
         ])
         .setup(|app| {
             let _ = dotenvy::from_filename("../../.env");
@@ -2838,7 +3236,7 @@ pub fn run() {
                     "Autentico admin token: LOADED ({} chars)",
                     t.len()
                 )),
-                Err(e) => log(&format!("Autentico admin token: MISSING — {}", e)),
+                Err(e) => log(&format!("Autentico admin token: MISSING - {}", e)),
             }
 
             let loaded_budget = load_budget(app.handle());
@@ -2986,24 +3384,34 @@ pub fn run() {
                         ("tasks.json", "tasks/tasks.json", "tasks"),
                         ("events.json", "calendar/events.json", "calendar"),
                         ("projects.json", "projects/projects.json", "projects"),
+                        ("tender_engagements.json", "tenders/tender_engagements.json", "tenders"),
+                        ("tender_rounds.json", "tenders/tender_rounds.json", "tenders"),
+                        ("tender_subprojects.json", "tenders/tender_subprojects.json", "tenders"),
+                        ("tender_checklist_items.json", "tenders/tender_checklist_items.json", "tenders"),
+                        ("tender_files.json", "tenders/tender_files.json", "tenders"),
                     ] {
                         if is_dirty(&poll_handle, &org_id, file_name) {
                             log(&format!(
-                                "Poller skipping {} — dirty flag present",
+                                "Poller skipping {} - dirty flag present",
                                 file_name
                             ));
                             continue;
                         }
 
+                        let key = format!("{}/shared/{}", org_id, s3_path);
+                        let poll_bucket = bucket_for_key(&key);
+
                         {
                             let st = poll_handle.state::<AppState>();
-                            if reserve_poll_budget(&poll_handle, &st, ApiBucket::Active).is_err() {
-                                log("Poller budget exhausted, aborting cycle");
-                                break;
+                            if reserve_poll_budget(&poll_handle, &st, poll_bucket).is_err() {
+                                log(&format!(
+                                    "Poller skipped {}: {:?} budget exhausted",
+                                    file_name, poll_bucket
+                                ));
+                                continue;
                             }
                         }
 
-                        let key = format!("{}/shared/{}", org_id, s3_path);
                         let head = match client.head_object().bucket(&bucket).key(&key).send().await
                         {
                             Ok(h) => h,
@@ -3024,8 +3432,12 @@ pub fn run() {
 
                         {
                             let st = poll_handle.state::<AppState>();
-                            if reserve_poll_budget(&poll_handle, &st, ApiBucket::Active).is_err() {
-                                break;
+                            if reserve_poll_budget(&poll_handle, &st, poll_bucket).is_err() {
+                                log(&format!(
+                                    "Poller skipped GET for {}: {:?} budget exhausted",
+                                    file_name, poll_bucket
+                                ));
+                                continue;
                             }
                         }
 
@@ -3066,7 +3478,7 @@ pub fn run() {
                 }
             });
 
-            // IT alerts poller (4h interval, org-scoped)
+            // IT alerts poller (4h interval)
             let alerts_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(120)).await;
@@ -3109,9 +3521,6 @@ mod tests {
 
     #[tokio::test]
     async fn flush_requeues_on_non_no_such_key_get_failure() {
-        // Hard to test without mocking the S3 client.
-        // Option: refactor flush_pending_json to take a closure for the GET
-        // and PUT, then test the closure-driven path with a stub that returns
-        // a generic S3 error. Not a trivial one-liner.
+        // Deferred: see UMS-B-001.
     }
 }

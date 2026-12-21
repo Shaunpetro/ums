@@ -719,3 +719,76 @@ Violation requires Pre-Change Discussion (rule 15) and supersedes this DEC.
 **Locked:** yes
 **Date:** 2026-12-08
 **Signed off by:** Shaunpetro (approved 2026-12-08)
+
+### DEC-090: Checklist item state model
+**Date:** 2026-12-21
+**Status:** Signed
+**Supersedes:** none
+**References:** DEC-074 (9 classifications), DEC-085 (Standard Checklist), DEC-091 (data preservation)
+
+Checklist item states are: `pending | attached | done | blocked | not_required`.
+
+- **pending**: not started, or file missing
+- **attached**: at least one file attached, awaiting sign-off
+- **done**: reviewed and signed off
+- **blocked**: waiting on external input; hard-blocks submit
+- **not_required**: skipped for this round; does not block submit
+
+Rationale: `in_progress` (previous value) reads as "someone is typing". `done`
+reads as "sign-off complete". Neither fits "the file is on the item, awaiting
+review". Adding `attached` gives the natural middle state, an explicit
+sign-off step, and unambiguous progress counting.
+
+`not_required` replaces `not_applicable`. Reason is optional (via `notes`).
+Round-scoped: the item is not required in this round; it may still be required
+in a later round if the client re-issues.
+
+**New fields:**
+- `TenderFile.description: String` (default "") - user-facing label per file,
+  e.g. "Procurement pricing", "Proof of account"
+- `TenderFile.linked_compliance_id: Option<String>` (default None) - provenance
+  when attached from Company Profile compliance
+- `TenderFile.compliance_expires_at: Option<String>` (default None) - snapshot
+  of the compliance family's current-version expiry at attach time
+- `RoundChecklistItem.is_optional: bool` (default false) - optional item; does
+  not block submit, not in "ready" numerator
+- `RoundChecklistItem.file_id` - deprecated, still readable, no longer written
+  (source of truth is `TenderFile.checklist_item_id`)
+- `RoundChecklistItem.linked_compliance_id` - deprecated (source of truth is
+  `TenderFile.linked_compliance_id`)
+
+**Migration:** see DEC-091 and `docs/architecture/DATA-PRESERVATION.md`.
+`in_progress` -> `attached` if a file is attached, else `pending`.
+`not_applicable` -> `not_required`. Idempotent, runs on `loadAll`.
+
+**Submit gate:**
+- `blocked` items: hard block, list them
+- `verification_check` items not `done`: hard block, list them
+- `pending` items: warn, list them, allow override
+- `attached` items: pass, counted as "ready but unsigned"
+- `not_required` items: pass
+- `is_optional` items: excluded from required counts
+
+### DEC-091: Data preservation discipline
+**Date:** 2026-12-21
+**Status:** Signed
+**References:** Rule 32 (read before replacing), Rule 37 (schema_version)
+
+Schema changes to local JSON files must follow `docs/architecture/DATA-PRESERVATION.md`.
+Summarised:
+
+1. Additive changes only: new fields are `#[serde(default)]` / optional TS; new
+   enum values are additive; renames need migration; removals deferred one stage.
+2. Migrate on read (idempotent, in the loader, not a one-off script).
+3. Never drop a JSON file without a DEC + sign-off + backup.
+4. Back up pre-migration files to `{org}/backup/{filename}.{yyyy-mm-dd}.bak`.
+5. Version every JSON file (`schema_version: N`). Refuse writes when file version
+   is newer than the app.
+6. State renames are migrations, not in-place edits. Preserve `state_changed_*`.
+7. Orphans preserved, not deleted.
+8. Migrations must be idempotent.
+9. Cross-PC order: all PCs update before edits resume; mismatch blocks writes.
+10. Test the migration (snapshot, apply, open, open again, compare) before merge.
+
+Formal elevation to Rule 44 (mandatory across all future stages) can be
+proposed at Stage 11 close, per rule 20. Until then DEC-091 governs.

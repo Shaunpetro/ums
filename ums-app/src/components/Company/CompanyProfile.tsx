@@ -1,10 +1,11 @@
 // Path: ums-app/src/components/Company/CompanyProfile.tsx
-// Purpose: S3-backed company profile with versioned compliance workflow.
+// Purpose: S3-backed company profile with versioned compliance workflow and local compliance cache.
 //          Banking section gated by admin:finance (DEC-058 L9).
+// Version: 0.4.0
 
 import { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { X, Building2, ShieldCheck, Mail, Save, Loader2, Plus, Trash2, Upload, Download, CheckCircle2, AlertTriangle, Clock, History, RotateCcw } from 'lucide-react';
+import { X, Building2, ShieldCheck, Mail, Save, Loader2, Plus, Trash2, Upload, Download, CheckCircle2, AlertTriangle, Clock, History, RotateCcw, RefreshCw } from 'lucide-react';
 import { useToast } from '../../context/ToastContext';
 import { useAuth } from '../../context/AuthContext';
 import { CompanyProfile as CompanyProfileType, DEFAULT_COMPANY_PROFILE } from '../../types/company';
@@ -18,6 +19,14 @@ import { open } from '@tauri-apps/plugin-dialog';
 
 interface Props { onClose: () => void; }
 
+interface CacheStatus {
+    last_checked_at: string | null;
+    file_count: number;
+    total_bytes: number;
+    profile_cached: boolean;
+    needs_refresh: boolean;
+}
+
 export default function CompanyProfile({ onClose }: Props) {
     const { user } = useAuth();
     const { toast } = useToast();
@@ -25,6 +34,8 @@ export default function CompanyProfile({ onClose }: Props) {
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
     const [profile, setProfile] = useState<CompanyProfileType>(DEFAULT_COMPANY_PROFILE);
+    const [cacheStatus, setCacheStatus] = useState<CacheStatus | null>(null);
+    const [refreshingCache, setRefreshingCache] = useState(false);
 
     const orgId = (user?.org || '').replace(/ /g, '_');
 
@@ -52,6 +63,26 @@ export default function CompanyProfile({ onClose }: Props) {
             })
             .catch(() => setLoading(false));
     }, [orgId]);
+
+    useEffect(() => {
+        if (!orgId) return;
+        invoke<CacheStatus>('get_compliance_cache_status', { orgId })
+            .then(setCacheStatus)
+            .catch(() => { });
+    }, [orgId]);
+
+    const handleRefreshCache = async () => {
+        setRefreshingCache(true);
+        try {
+            const status = await invoke<CacheStatus>('refresh_compliance_cache', { orgId, force: true });
+            setCacheStatus(status);
+            toast('Compliance cache refreshed', 'success');
+        } catch (err) {
+            toast(`Refresh failed: ${err}`, 'error');
+        } finally {
+            setRefreshingCache(false);
+        }
+    };
 
     const handleSave = async () => {
         setSaving(true);
@@ -94,7 +125,31 @@ export default function CompanyProfile({ onClose }: Props) {
                             <p className="marker" style={{ fontSize: '12px' }}>Company Profile & Settings</p>
                         </div>
                     </div>
-                    <button className="modal-close" onClick={onClose}><X size={20} /></button>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                        {cacheStatus && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }} title="Compliance cache status">
+                                <span className="marker" style={{ fontSize: '11px' }}>
+                                    Cache: {cacheStatus.file_count} file{cacheStatus.file_count === 1 ? '' : 's'}
+                                    {cacheStatus.last_checked_at
+                                        ? ` · checked ${cacheStatus.last_checked_at.slice(0, 16).replace('T', ' ')}`
+                                        : ' · never checked'}
+                                </span>
+                                {canEdit && (
+                                    <button
+                                        className="outline-btn"
+                                        onClick={handleRefreshCache}
+                                        disabled={refreshingCache}
+                                        style={{ padding: '4px 10px', fontSize: '11px', display: 'flex', alignItems: 'center', gap: '4px' }}
+                                        title="Force refresh compliance files from cloud"
+                                    >
+                                        <RefreshCw size={11} className={refreshingCache ? 'spin' : ''} />
+                                        {refreshingCache ? '...' : 'Refresh Cache'}
+                                    </button>
+                                )}
+                            </div>
+                        )}
+                        <button className="modal-close" onClick={onClose}><X size={20} /></button>
+                    </div>
                 </div>
 
                 <div style={{ display: 'flex', gap: '16px', borderBottom: '1px solid var(--ubv-border)', marginBottom: '24px' }}>

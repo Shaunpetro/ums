@@ -1,5 +1,6 @@
 // Path: ums-app/src/utils/emailTemplate.ts
 // Purpose: Types and HTML compiler for the structured email template schema.
+// Version: 0.4.0
 
 export interface EmailTemplate {
     header: {
@@ -62,7 +63,19 @@ function escapeHtml(s: string): string {
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+// Reject dangerous URL schemes. Allow http(s), mailto, tel, or relative paths.
+function safeUrl(url: string): string {
+    if (!url) return '';
+    const trimmed = url.trim();
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith('javascript:') || lower.startsWith('data:') || lower.startsWith('vbscript:')) {
+        return '#';
+    }
+    return trimmed;
 }
 
 function textToHtml(text: string): string {
@@ -77,18 +90,18 @@ function textToHtml(text: string): string {
 
 export function compileEmailTemplate(t: EmailTemplate): string {
     const header = `
-    <tr><td style="background:${t.header.background_color};padding:24px;text-align:center;">
-      ${t.header.logo_url ? `<img src="${t.header.logo_url}" height="48" alt="Logo" style="display:inline-block;"/>` : ''}
-      ${t.header.tagline ? `<div style="color:${t.header.text_color};margin-top:10px;font-size:12px;letter-spacing:0.5px;">${escapeHtml(t.header.tagline)}</div>` : ''}
+    <tr><td style="background:${escapeHtml(t.header.background_color)};padding:24px;text-align:center;">
+      ${t.header.logo_url ? `<img src="${escapeHtml(safeUrl(t.header.logo_url))}" height="48" alt="Logo" style="display:inline-block;"/>` : ''}
+      ${t.header.tagline ? `<div style="color:${escapeHtml(t.header.text_color)};margin-top:10px;font-size:12px;letter-spacing:0.5px;">${escapeHtml(t.header.tagline)}</div>` : ''}
     </td></tr>`;
 
     const bannerHasContent = t.banner.image_url || t.banner.headline || t.banner.subtext || t.banner.button_text;
     const banner = bannerHasContent ? `
-    <tr><td style="background:${t.banner.background_color};padding:40px 24px;text-align:center;">
-      ${t.banner.image_url ? `<img src="${t.banner.image_url}" alt="Banner" style="max-width:100%;display:block;margin:0 auto 16px;"/>` : ''}
+    <tr><td style="background:${escapeHtml(t.banner.background_color)};padding:40px 24px;text-align:center;">
+      ${t.banner.image_url ? `<img src="${escapeHtml(safeUrl(t.banner.image_url))}" alt="Banner" style="max-width:100%;display:block;margin:0 auto 16px;"/>` : ''}
       ${t.banner.headline ? `<h1 style="color:#ffffff;margin:0 0 12px 0;font-size:24px;font-weight:600;">${escapeHtml(t.banner.headline)}</h1>` : ''}
       ${t.banner.subtext ? `<p style="color:#ffffff;opacity:0.92;margin:0 0 20px 0;font-size:14px;line-height:1.5;">${escapeHtml(t.banner.subtext)}</p>` : ''}
-      ${t.banner.button_text ? `<a href="${escapeHtml(t.banner.button_url || '#')}" style="display:inline-block;background:#ffffff;color:${t.banner.background_color};padding:12px 28px;text-decoration:none;border-radius:6px;font-weight:600;font-size:14px;">${escapeHtml(t.banner.button_text)}</a>` : ''}
+      ${t.banner.button_text ? `<a href="${escapeHtml(safeUrl(t.banner.button_url || '#'))}" style="display:inline-block;background:#ffffff;color:${escapeHtml(t.banner.background_color)};padding:12px 28px;text-decoration:none;border-radius:6px;font-weight:600;font-size:14px;">${escapeHtml(t.banner.button_text)}</a>` : ''}
     </td></tr>` : '';
 
     const body = t.body.content ? `
@@ -106,7 +119,7 @@ export function compileEmailTemplate(t: EmailTemplate): string {
     if (t.footer.address) footerLines.push(`<div>${escapeHtml(t.footer.address)}</div>`);
     const contactBits = [t.footer.phone, t.footer.email].filter(Boolean).map(escapeHtml).join(' | ');
     if (contactBits) footerLines.push(`<div>${contactBits}</div>`);
-    if (t.footer.unsubscribe_url) footerLines.push(`<div style="margin-top:10px;"><a href="${escapeHtml(t.footer.unsubscribe_url)}" style="color:#888;text-decoration:underline;">Unsubscribe</a></div>`);
+    if (t.footer.unsubscribe_url) footerLines.push(`<div style="margin-top:10px;"><a href="${escapeHtml(safeUrl(t.footer.unsubscribe_url))}" style="color:#888;text-decoration:underline;">Unsubscribe</a></div>`);
 
     const footer = footerLines.length > 0 ? `
     <tr><td style="background:#f9f9f9;padding:24px 40px;text-align:center;color:#888888;font-size:11px;line-height:1.6;">

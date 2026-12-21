@@ -1,5 +1,6 @@
 // Path: ums-app/src-tauri/src/rbac.rs
-// Purpose: Role-to-capability mapping per DEC-055, DEC-057, and DEC-060.
+// Purpose: Role-to-capability mapping per DEC-055, DEC-057, DEC-060, DEC-088.
+// Version: 0.4.0
 
 pub fn capabilities_for_role(role: &str) -> Vec<String> {
     let caps: &[&str] = match role {
@@ -9,6 +10,8 @@ pub fn capabilities_for_role(role: &str) -> Vec<String> {
             "admin:profile",
             "admin:finance",
             "admin:users",
+            "admin:checklist",
+            "read:money",
             "write:accounting",
             "write:executive",
             "write:finance",
@@ -26,6 +29,8 @@ pub fn capabilities_for_role(role: &str) -> Vec<String> {
             "admin:profile",
             "admin:finance",
             "admin:users",
+            "admin:checklist",
+            "read:money",
             "write:accounting",
             "write:executive",
             "write:finance",
@@ -41,6 +46,7 @@ pub fn capabilities_for_role(role: &str) -> Vec<String> {
         ],
         "finance_manager" => &[
             "read:all",
+            "read:money",
             "write:accounting",
             "write:finance",
             "write:management",
@@ -66,6 +72,8 @@ pub fn capabilities_for_role(role: &str) -> Vec<String> {
         ],
         "pa" => &[
             "read:all",
+            "admin:checklist",
+            "read:money",
             "write:executive",
             "write:finance",
             "write:tenders",
@@ -78,8 +86,11 @@ pub fn capabilities_for_role(role: &str) -> Vec<String> {
         ],
         "pm" => &[
             "read:all",
+            "admin:checklist",
+            "read:money",
             "write:management",
             "read:tenders",
+            "write:tenders",
             "read:finance",
             "admin:profile",
             "admin:finance",

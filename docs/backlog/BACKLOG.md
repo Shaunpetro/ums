@@ -348,3 +348,231 @@ All TODOs, deferred items, and known gaps live here. Never in code comments. Eac
 - **Blocking:** no
 - **Owner:** Petro@ATG
 - **Date added:** 2026-12-14
+
+### UMS-B-023: Tenders notification system
+- Description: Who gets notified when deadlines approach, checklist items due, client responds. Deferred to Phase 3+.
+- Blocking: No.
+- Owner: Petro
+
+### UMS-B-024: Tenders approval workflow
+- Description: Do bids need director approval before submission? Sign-off capture. Deferred to Phase 3+.
+- Blocking: No.
+- Owner: Petro + Shaunpetro (policy decision)
+
+### UMS-B-025: Tenders reporting/dashboard
+- Description: Win-rate report, pipeline value, deadlines this week. Phase 5 (API needed) or Phase 3 (local aggregation).
+- Blocking: No.
+- Owner: Petro
+
+### UMS-B-026: Tenders file size limits
+- Description: Eskom ITT says 500MB per doc, 4GB total. Harmony might differ. Per-client limit config. Warning before upload. Phase 4.
+- Blocking: No.
+- Owner: Petro
+
+### UMS-B-027: Tenders bulk operations
+- Description: Bulk classify annexure rows, bulk accept checklist items, bulk assign tasks. Phase 4 pack-ingestion ergonomics.
+- Blocking: No.
+- Owner: Petro
+
+### UMS-B-028: Tenders search integration
+- Description: Tender records and tender pack text in global search. Phase 4 (after pack ingestion) or Phase 5 (API).
+- Blocking: No.
+- Owner: Petro
+
+### UMS-B-029: Tender filename collision handling
+- Description: Two users upload "pricing.xlsx" - auto-suffix or version? Need decision before Phase 2 file uploads ship.
+- Blocking: **Phase 2** - needs answer.
+- Owner: Petro
+
+### UMS-B-030: Tenders multi-user concurrent edit
+- Description: Two users editing same checklist item. Phase 5 sync handles version conflicts. Phase 2-4 local-first means single user per PC (no conflict). Confirm.
+- Blocking: No (Phase 2 single-user safe).
+- Owner: Petro
+
+### UMS-B-031: Tenders duplicate detection across rounds
+- Description: Round 2 (RFQ) needs same SBDs as Round 1. Re-upload or reference? Recommend: reference previous round's file if valid. Phase 3+.
+- Blocking: No.
+- Owner: Petro
+
+## Stage 11 additions
+
+### UMS-B-029: Tender filename collision handling - RESOLVED
+- **Description (original):** Two users upload "pricing.xlsx" - auto-suffix or version?
+- **Resolution:** Files stored under `{org_id}/tenders_files/{round_id}/{file_id}/{filename}` where `file_id` is frontend-generated UUIDv7. Original filename retained. No collision possible across rounds, items, or users. Implemented in `tenders.rs::upload_tenders_file` and `Tenders.tsx::handleFileUpload`.
+- **Blocking:** no
+- **Owner:** Petro
+- **Resolved:** 2026-12-17 (Stage 11 Phase 2)
+
+### UMS-B-032: Tenders template editor UI
+- **Description:** The standard checklist template (86 items across 10 categories) currently seeds 12 starter items via `seed_checklist_template`. A full template editor under Company Profile → Compliance is needed: view all items, edit, version bump, audit log, suggest-addition review queue. Gate: `admin:checklist`.
+- **Blocking:** no for Phase 2. Phase 3 requires for full template management.
+- **Owner:** Petro
+- **Date added:** 2026-12-17
+
+### UMS-B-033: Tenders full 86-item seed data
+- **Description:** PM's VSC Tender and RFI Document Checklist v1 has 86 items across 10 categories. Phase 2 seed ships 12 starter items (one per category as demonstration). Populating the full 86 is a data task, not code, but should ship with the template editor (UMS-B-032). Reference: `docs/architecture/samples/VSC-Tender-Checklist-v1.pdf`.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-17
+
+### UMS-B-034: Field-scoped Company Profile save
+- **Description:** `save_company_profile` in `lib.rs` is full-overwrite. Two users editing identity vs banking overwrite each other (C11/C31). Compliance cache reduces reads but does not fix the bug. Fix: split save into field-scoped endpoints (`save_profile_identity`, `save_profile_banking`, `save_profile_branding`, `save_profile_email`) OR add merge-on-write for `company_profile.json` (needs flattening of nested `versions[]` per C15/R6). Recommend field-scoped save.
+- **Blocking:** no. Blocks DEC-081 (Awards/Completions/Referrals tabs, Phase 3) and DEC-085 (Standard Checklist editor, Phase 3) if concurrent edits are expected.
+- **Owner:** Petro
+- **Date added:** 2026-12-17
+
+### UMS-B-035: Compliance cache size cap
+- **Description:** Compliance cache in `{org_id}/compliance_cache/files/` has no hard cap. Current-version-per-family only, GC'd on refresh, but old certificates are not kept (good). Recommend: cap at 500 MB, evict oldest on overflow. Track with `ComplianceCacheStatus.total_bytes`.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-17
+
+### UMS-B-036: resolve_compliance_file UI wiring
+- **Description:** `resolve_compliance_file` command exists in `lib.rs` but is not called from UI. Phase 3 compilation needs it: for checklist items with `classification = 'attach_from_profile'`, resolve `linked_compliance_id` to the local file path and include in the bid PDF/ZIP. Also for the Tenders checklist "Attach from Profile" button.
+- **Blocking:** no for Phase 2. Phase 3 compilation dependency.
+- **Owner:** Petro
+- **Date added:** 2026-12-17
+
+### UMS-B-037: Email template engine decision
+- **Description:** Current `compileEmailTemplate` was escaped (rule 7 fix, C53). Engine swap to React Email (`resend/react-email`, MIT) is the recommendation (C56). Requires browser-render spike in Tauri (Vite alias for `react-dom/server`) before dependency sign-off (rule 19/40). Keeps current JSON schema as props. Add plain-text output via `toPlainText`. No drag-drop editor (defer to Phase 3 or DOC-026 mail composer).
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-17
+
+### UMS-B-038: Old-version compliance cache GC
+- **Description:** `refresh_compliance_cache` GCs files no longer referenced by any family's current version. Old versions' files stay in S3 (not in local cache). If Phase 3 needs to resolve old versions for audit or compilation history, `resolve_compliance_file` needs a fallback to download from S3 when the local cache misses. Phase 3 decision.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-17
+
+### UMS-B-039: Company Profile schema_version
+- **Description:** `company_profile.json` has no `schema_version` field. Rule 37 requires it with migrate-on-read. `utils/compliance.ts::migrateLegacyDoc` handles compliance docs but not the profile itself. Add `schema_version: 1` and a migration registry. Scope with UMS-B-008 (local config JSON schema_version).
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-17
+
+### UMS-B-040: Tenders auto-expiry server-side (Phase 5)
+- **Description:** Phase 2 auto-expiry runs client-side in `Tenders.tsx` effect on load. If nobody opens Tenders, rounds past validity stay in `submitted` state. Phase 5 API should run expiry server-side on a schedule. Client effect stays as a fallback. Also need to detect `expected_response_by` (closing + validity) for round auto-expiry per DEC-079.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-17
+
+### UMS-B-041: Tenders ActivityEvent shape
+- **Description:** Phase 2 has no activity feed. Handover notes this. Phase 3 should add `tender_activity_events.json` with DEC-069 shape: `{id, tender_id, round_id, event_type, author_id, timestamp, data}` where `data` has `{field, old_value, new_value}` for changes. `created`, `changed`, `comment`, `moved`, `binned`, `restored`, `visibility`, `member`, `converted`, `imported`, `conflict`.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-17
+
+### UMS-B-042: Tenders Restricted visibility UI (Phase 5)
+- **Description:** `TenderEngagement.visibility` defaults to `company`. Restricted visibility (DEC-070) is not exposed in UI until Phase 5 (server-enforced). Confirm `visibility` field stays write-only (defaults) until Phase 5.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-17
+
+### UMS-B-043: Tenders auto-expiry of pending sub-projects on award/loss
+- **Description:** DEC-073 says on award, sub-projects with `becomes_workstream_on_award = true` become project workstreams, others archive. Phase 2 does not implement this because ConversionLink is Phase 3. Phase 3 to ship with conversion.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-17
+
+### UMS-B-044: Tenders `expected_response_by` computed field
+- **Description:** `TenderRound.expected_response_by` is null in Phase 2. Should compute as `closing_date + validity_period_days` per DEC-079 when both are present. Add to `Tenders.tsx` display and auto-expiry logic (currently uses `submitted_at + validity`).
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-17
+
+### UMS-B-045: Email preview iframe sandbox hardening
+- **Description:** `CompanyProfile.tsx` renders `compileEmailTemplate(template)` in `<iframe srcDoc={...} sandbox="allow-same-origin">`. Values are now escaped, but `allow-same-origin` still allows the iframe to access same-origin cookies/storage. Consider removing `allow-same-origin` since the preview does not need it. Low priority given input is admin-controlled.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-17
+
+### UMS-B-046: Compliance cache refresh concurrency
+- **Description:** `refresh_compliance_cache` is called from `AppShell` on mount and from `CompanyProfile` on Refresh Cache click. If both fire concurrently (modal opened during initial refresh), two GETs run. Add a simple `in_flight` mutex in `AppState` or a manifest `refreshing_since` field.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-17
+
+### UMS-B-047: Template-level is_optional
+- **Description:** `RoundChecklistItem.is_optional` exists but `ChecklistTemplateItem` has no `is_optional` flag. Add so template authors can mark optional items once (e.g. "Company brochure"). Phase 2.6 works with per-round toggle only.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-21
+
+### UMS-B-048: Sub-project-level checklist
+- **Description:** Checklist is round-scoped. Multiple sub-projects (procurement + installation) share the round checklist. Files carry `sub_project_id` for affiliation. A sub-project-level checklist (each sub-project has its own smaller set) is a Phase 3 feature.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-21
+
+### UMS-B-049: Sign-off workflow with roles
+- **Description:** Currently the user who attaches also signs off. A PM-reviewed workflow (attached by X, signed off by Y, approved by Z) is Phase 3.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-21
+
+### UMS-B-050: File versioning on compliance renewal
+- **Description:** Attached compliance file is a snapshot at attach time. If B-BBEE renews v1->v2, attached file stays v1. Add "swap to latest version" action + "expires" live check. Phase 3.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-21
+
+### UMS-B-051: Read-only after submit
+- **Description:** Snapshots go to S3 on submit, but local files stay editable. Editing after submit diverges from snapshot. Phase 3: read-only after submit (or explicit unsubmit to edit).
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-21
+
+### UMS-B-052: Submission receipt visibility
+- **Description:** `SubmissionReceipt` created on submit, never shown in UI. Should show "Submitted at ... by ..." with portal ref. Phase 2.7.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-21
+
+### UMS-B-053: Bulk ops beyond Sign off all
+- **Description:** Currently "Sign off all attached". Add: mark all not-required, filter to pending only, mark selected done, expand/collapse all. Phase 2.7.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-21
+
+### UMS-B-054: Sticky round header
+- **Description:** Round header (title, tracker, submit button) scrolls off. Sticky at top of page-content. Phase 2.7.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-21
+
+### UMS-B-055: Pricing data form (form_data)
+- **Description:** `pricing_data` classification is file-based only. `form_data` field unused. Either wire pricing grid (structured entry) or rename classification to `pricing_schedule`. Phase 3.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-21
+
+### UMS-B-056: Sort categories by template order
+- **Description:** Categories currently sort alphabetically (B-BBEE first). Template order is Company registration -> Tax -> B-BBEE -> ... Use template item_number sequence for ordering. Phase 2.7.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-21
+
+### UMS-B-057: Show state_changed_by (named user)
+- **Description:** `state_changed_by` is set but not displayed (roster not fetched in Tenders). Show "Attached by Petro 2h ago" once roster is wired. Phase 2.7.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-21
+
+### UMS-B-058: Pre-submit summary enhancements
+- **Description:** Pre-submit modal lists pending/blocked/attached counts. Add: per-item notes inline, "review now" links, PDF preview of attached files. Phase 2.7 / Phase 3.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-21
+
+### UMS-B-059: back up tenders JSON before migration
+- **Description:** DEC-091 requires backup to `{org}/backup/{filename}.{yyyy-mm-dd}.bak` before migration. Add `backup_tenders_file` command + call in loader if migration is destructive (state rename, orphan repair). Phase 2.6 follow-up.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-21
+
+### UMS-B-060: schema_version gate on cross-PC mismatch
+- **Description:** DEC-091 principle 5: refuse writes when file `schema_version` is newer than the app. Add check in `write_tenders_file`. Prevents old PC downgrading new-shape files. Phase 2.6 follow-up.
+- **Blocking:** no
+- **Owner:** Petro
+- **Date added:** 2026-12-21
